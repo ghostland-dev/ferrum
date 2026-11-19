@@ -1,0 +1,29 @@
+[package]
+name = "ferrum"
+version = "0.1.0"
+edition = "2021"
+description = "Fast, secure and lightweight Rust web server with a built-in AI inference gateway"
+repository = "https://github.com/ghostland-dev/ferrum"
+homepage = "https://ghostland-dev.github.io/ferrum/"
+keywords = ["web-server", "ai-gateway", "reverse-proxy", "llm", "ollama"]
+categories = ["web-programming::http-server", "command-line-utilities"]
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+axum = { version = "0.7", default-features = false, features = ["http1", "http2", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tower = { version = "0.4", features = ["limit", "load-shed", "timeout"] }
+tower-http = { version = "0.5", features = ["compression-full", "fs", "trace", "timeout", "limit"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+governor = "0.6"
+subtle = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
