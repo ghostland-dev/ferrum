@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrum</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+<style>
+:root{--bg:#fbf8f5;--ink:#1d1a17;--mute:#6f665e;--accent:#e2571c;--line:#e8e0d8}
+@media (prefers-color-scheme:dark){:root{--bg:#14110f;--ink:#f3ede7;--mute:#a1968b;--accent:#ff8a4c;--line:#322c27}}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;place-items:center;min-height:100vh;text-align:center;padding:24px}
+img{width:128px;height:128px}
+h1{font-size:44px;margin:16px 0 4px;letter-spacing:.04em}
+p{color:var(--mute);max-width:34rem;margin:8px auto}
+code{background:var(--line);padding:2px 6px;border-radius:5px;font-size:.9em}
+a{color:var(--accent)}
+</style>
+</head>
+<body>
+<main>
+  <img src="/logo.svg" alt="Ferrum logo">
+  <h1>FERRUM</h1>
+  <p>Your Rust web server is up: fast, secure and lightweight.</p>
+  <p>Drop your files into <code>./public</code>. The AI gateway answers under <code>/v1/*</code>.</p>
+</main>
+</body>
+</html>
