@@ -1,41 +1,145 @@
-//! Ferrum: a fast, secure and lightweight Rust web server.
+//! Ferrum: a fast, secure and lightweight Rust web server with a built-in AI inference gateway.
 //!
 //! * Static files with SPA fallback (gzip / brotli / zstd)
-//! * Hardened security headers on every response
+//! * `/v1/*`: streaming AI reverse proxy (Ollama, vLLM, llama.cpp, ...)
+//! * Multiple API keys, checked in constant time
+//! * Per-IP rate limiting, size/time limits, load shedding
 //! * Graceful shutdown
 
-use std::net::SocketAddr;
+use std::{
+    net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
-    extract::Request,
-    http::{HeaderMap, HeaderName, HeaderValue},
+    body::Body,
+    extract::{ConnectInfo, Request, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
-    response::Response,
-    routing::get,
+    response::{IntoResponse, Response},
+    routing::{any, get},
     Router,
 };
+use governor::{clock::DefaultClock, state::keyed::DefaultKeyedStateStore, Quota, RateLimiter};
+use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, signal};
+use tower::{limit::GlobalConcurrencyLimitLayer, load_shed::LoadShedLayer, ServiceBuilder};
 use tower_http::{
     compression::CompressionLayer,
+    limit::RequestBodyLimitLayer,
     services::{ServeDir, ServeFile},
+    timeout::TimeoutLayer,
     trace::TraceLayer,
 };
-use tracing::info;
+use tracing::{info, warn};
+
+type IpLimiter = RateLimiter<IpAddr, DefaultKeyedStateStore<IpAddr>, DefaultClock>;
+
+// ───────────────────────────── Shared state ────────────────────────────
+
+#[derive(Clone)]
+struct AppState {
+    client: reqwest::Client,
+    upstream: Arc<str>,
+    keys: Arc<Vec<Vec<u8>>>,
+    upstream_key: Option<Arc<str>>,
+    limiter: Arc<IpLimiter>,
+    trust_proxy: bool,
+    max_body: usize,
+}
+
+// ───────────────────────────── Configuration ────────────────────────────
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// First non-empty variable among `keys`, otherwise `default`.
+fn env_first(keys: &[&str], default: &str) -> String {
+    keys.iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn env_parse<T: std::str::FromStr>(key: &str, default: &str) -> T {
+    env_or(key, default)
+        .parse()
+        .unwrap_or_else(|_| panic!("invalid value for {key}"))
+}
+
+fn split_list(s: &str) -> impl Iterator<Item = &str> {
+    s.split(',').map(str::trim).filter(|x| !x.is_empty())
+}
+
+// ───────────────────────────────── main ─────────────────────────────────
+
 #[tokio::main]
 async fn main() {
+    let addr: SocketAddr = env_or("BIND", "0.0.0.0:8080")
+        .parse()
+        .expect("invalid BIND");
+
     tracing_subscriber::fmt()
         .with_env_filter(env_or("RUST_LOG", "info"))
         .init();
 
-    let addr: SocketAddr = env_or("BIND", "0.0.0.0:8080")
-        .parse()
-        .expect("invalid BIND");
     let public_dir = env_or("PUBLIC_DIR", "public");
+    let rps: u32 = env_parse("RATE_LIMIT_RPS", "20");
+    let max_conns: usize = env_parse("MAX_CONCURRENCY", "1024");
+    let max_body: usize = env_parse("MAX_BODY_BYTES", "10485760");
+    let trust_proxy = env_or("TRUST_PROXY", "false") == "true";
+
+    let upstream = env_or("UPSTREAM_URL", "http://127.0.0.1:11434");
+    let upstream = upstream.trim_end_matches('/');
+
+    let keys: Vec<Vec<u8>> = split_list(&env_first(&["API_KEYS", "API_KEY"], ""))
+        .map(|k| k.as_bytes().to_vec())
+        .collect();
+    if keys.is_empty() {
+        warn!("API_KEYS is not set: /v1/* is OPEN. Set it in production.");
+    }
+
+    let state = AppState {
+        client: reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()
+            .expect("HTTP client"),
+        upstream: Arc::from(upstream),
+        keys: Arc::new(keys),
+        upstream_key: std::env::var("UPSTREAM_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty())
+            .map(Arc::from),
+        limiter: Arc::new(RateLimiter::keyed(Quota::per_second(
+            NonZeroU32::new(rps.max(1)).unwrap(),
+        ))),
+        trust_proxy,
+        max_body,
+    };
+
+    // Periodically purge the limiter table so memory does not grow.
+    {
+        let l = state.limiter.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                t.tick().await;
+                l.retain_recent();
+                l.shrink_to_fit();
+            }
+        });
+    }
+
+    // AI gateway: API key + rate limit + long timeout (streamed generation).
+    let api = Router::new()
+        .route("/v1/*path", any(proxy))
+        .layer(middleware::from_fn_with_state(state.clone(), rate_limit))
+        .layer(middleware::from_fn_with_state(state.clone(), auth))
+        .layer(TimeoutLayer::new(Duration::from_secs(300)));
 
     let index = format!("{public_dir}/index.html");
     let static_files = ServeDir::new(&public_dir)
@@ -45,22 +149,103 @@ async fn main() {
 
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(ready))
+        .merge(api)
         .fallback_service(static_files)
         .layer(middleware::from_fn(security_headers))
-        .layer(TraceLayer::new_for_http())
-        .layer(CompressionLayer::new());
+        .layer(
+            ServiceBuilder::new()
+                .layer(TraceLayer::new_for_http())
+                // Load shedding: answer 503 right away instead of queueing forever.
+                .layer(axum::error_handling::HandleErrorLayer::new(|_| async {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }))
+                .layer(LoadShedLayer::new())
+                .layer(GlobalConcurrencyLimitLayer::new(max_conns))
+                .layer(RequestBodyLimitLayer::new(max_body))
+                .layer(CompressionLayer::new()),
+        )
+        .with_state(state.clone());
 
     let listener = TcpListener::bind(addr).await.expect("cannot bind address");
     info!(
-        "Ferrum {} listening on http://{addr}",
-        env!("CARGO_PKG_VERSION")
+        "Ferrum {} listening on http://{addr} · upstream {}",
+        env!("CARGO_PKG_VERSION"),
+        state.upstream
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("server error");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("server error");
     info!("shutdown complete");
+}
+
+// ──────────────────────────────── Middlewares ───────────────────────────
+
+fn key_ok(keys: &[Vec<u8>], token: &[u8]) -> bool {
+    // Check every key, without short-circuiting.
+    let mut ok = 0u8;
+    for k in keys {
+        ok |= k.as_slice().ct_eq(token).unwrap_u8();
+    }
+    ok == 1
+}
+
+/// Bearer authentication (several keys, constant time).
+async fn auth(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    if !s.keys.is_empty() {
+        let ok = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|t| key_ok(&s.keys, t.as_bytes()))
+            .unwrap_or(false);
+        if !ok {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+                "unauthorized",
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+fn client_ip(trust_proxy: bool, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    if !trust_proxy {
+        return peer;
+    }
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(peer)
+}
+
+/// Per-IP rate limiting (token bucket).
+async fn rate_limit(
+    State(s): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let ip = client_ip(s.trust_proxy, peer.ip(), req.headers());
+    if s.limiter.check_key(&ip).is_err() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "1")],
+            "rate limited",
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// Security headers on every response.
@@ -73,6 +258,17 @@ async fn security_headers(req: Request, next: Next) -> Response {
     set(h, "x-content-type-options", "nosniff");
     set(h, "x-frame-options", "DENY");
     set(h, "referrer-policy", "no-referrer");
+    set(h, "cross-origin-opener-policy", "same-origin");
+    set(
+        h,
+        "permissions-policy",
+        "camera=(), microphone=(), geolocation=()",
+    );
+    set(
+        h,
+        "strict-transport-security",
+        "max-age=63072000; includeSubDomains",
+    );
     set(
         h,
         "content-security-policy",
@@ -80,6 +276,78 @@ async fn security_headers(req: Request, next: Next) -> Response {
     );
     res
 }
+
+// ───────────────────────────── AI gateway ───────────────────────────────
+
+/// Reverse proxy. The request (a small JSON body) is read into memory;
+/// the **response is never buffered** (SSE / live tokens).
+async fn proxy(State(s): State<AppState>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, s.max_body).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "payload too large").into_response(),
+    };
+    let path_q = parts
+        .uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
+        .unwrap_or(reqwest::Method::POST);
+    let mut rb = s
+        .client
+        .request(method, format!("{}{}", s.upstream, path_q));
+
+    // Header allow-list: the client's Authorization is never forwarded.
+    for name in [header::CONTENT_TYPE, header::ACCEPT] {
+        if let Some(v) = parts.headers.get(&name) {
+            rb = rb.header(name.as_str(), v.as_bytes());
+        }
+    }
+    if parts.method != Method::GET && parts.method != Method::HEAD {
+        rb = rb.body(bytes);
+    }
+    if let Some(k) = &s.upstream_key {
+        rb = rb.bearer_auth(&**k);
+    }
+
+    match rb.send().await {
+        Ok(resp) => {
+            let mut out = Response::builder().status(resp.status().as_u16());
+            for name in [header::CONTENT_TYPE, header::CACHE_CONTROL] {
+                if let Some(v) = resp.headers().get(name.as_str()) {
+                    out = out.header(name, v.as_bytes());
+                }
+            }
+            // Stop nginx and friends from buffering tokens.
+            out = out.header("x-accel-buffering", "no");
+            out.body(Body::from_stream(resp.bytes_stream()))
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+        }
+        Err(e) => {
+            warn!("upstream unreachable: {e}");
+            (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response()
+        }
+    }
+}
+
+/// Ready when the upstream answers.
+async fn ready(State(s): State<AppState>) -> StatusCode {
+    let ok = s
+        .client
+        .get(&*s.upstream)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .is_ok();
+    if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+// ───────────────────────────── Utilities ────────────────────────────────
 
 async fn shutdown_signal() {
     let ctrl_c = async { signal::ctrl_c().await.expect("ctrl-c handler") };
