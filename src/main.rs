@@ -1,7 +1,8 @@
 //! Ferrum: a fast, secure and lightweight Rust web server with a built-in AI inference gateway.
 //!
 //! * Static files with SPA fallback (gzip / brotli / zstd)
-//! * `/v1/*`: streaming AI reverse proxy (Ollama, vLLM, llama.cpp, ...)
+//! * `/v1/*`: streaming AI reverse proxy with round-robin load balancing
+//!   and **automatic failover** across several backends
 //! * Multiple API keys, checked in constant time
 //! * Per-IP rate limiting, size/time limits, load shedding
 //! * Graceful shutdown
@@ -9,8 +10,11 @@
 use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
-    sync::Arc,
-    time::Duration,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -33,21 +37,40 @@ use tower_http::{
     timeout::TimeoutLayer,
     trace::TraceLayer,
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 type IpLimiter = RateLimiter<IpAddr, DefaultKeyedStateStore<IpAddr>, DefaultClock>;
 
 // ───────────────────────────── Shared state ────────────────────────────
 
+struct Backend {
+    url: String,
+    /// Time (ms since start-up) until which the backend is paused.
+    down_until: AtomicU64,
+}
+
 #[derive(Clone)]
 struct AppState {
     client: reqwest::Client,
-    upstream: Arc<str>,
+    backends: Arc<Vec<Backend>>,
+    rr: Arc<AtomicUsize>,
     keys: Arc<Vec<Vec<u8>>>,
     upstream_key: Option<Arc<str>>,
     limiter: Arc<IpLimiter>,
+    started: Instant,
     trust_proxy: bool,
+    cooldown_ms: u64,
     max_body: usize,
+}
+
+impl AppState {
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+    fn mark_down(&self, i: usize) {
+        let until = self.now_ms() + self.cooldown_ms;
+        self.backends[i].down_until.store(until, Relaxed);
+    }
 }
 
 // ───────────────────────────── Configuration ────────────────────────────
@@ -90,10 +113,19 @@ async fn main() {
     let rps: u32 = env_parse("RATE_LIMIT_RPS", "20");
     let max_conns: usize = env_parse("MAX_CONCURRENCY", "1024");
     let max_body: usize = env_parse("MAX_BODY_BYTES", "10485760");
+    let cooldown: u64 = env_parse("BACKEND_COOLDOWN_SECS", "10");
     let trust_proxy = env_or("TRUST_PROXY", "false") == "true";
 
-    let upstream = env_or("UPSTREAM_URL", "http://127.0.0.1:11434");
-    let upstream = upstream.trim_end_matches('/');
+    let backends: Vec<Backend> = split_list(&env_first(
+        &["UPSTREAM_URLS", "UPSTREAM_URL"],
+        "http://127.0.0.1:11434",
+    ))
+    .map(|u| Backend {
+        url: u.trim_end_matches('/').to_string(),
+        down_until: AtomicU64::new(0),
+    })
+    .collect();
+    assert!(!backends.is_empty(), "no backend configured");
 
     let keys: Vec<Vec<u8>> = split_list(&env_first(&["API_KEYS", "API_KEY"], ""))
         .map(|k| k.as_bytes().to_vec())
@@ -108,7 +140,8 @@ async fn main() {
             .pool_idle_timeout(Duration::from_secs(60))
             .build()
             .expect("HTTP client"),
-        upstream: Arc::from(upstream),
+        backends: Arc::new(backends),
+        rr: Arc::new(AtomicUsize::new(0)),
         keys: Arc::new(keys),
         upstream_key: std::env::var("UPSTREAM_API_KEY")
             .ok()
@@ -117,7 +150,9 @@ async fn main() {
         limiter: Arc::new(RateLimiter::keyed(Quota::per_second(
             NonZeroU32::new(rps.max(1)).unwrap(),
         ))),
+        started: Instant::now(),
         trust_proxy,
+        cooldown_ms: cooldown * 1000,
         max_body,
     };
 
@@ -169,9 +204,9 @@ async fn main() {
 
     let listener = TcpListener::bind(addr).await.expect("cannot bind address");
     info!(
-        "Ferrum {} listening on http://{addr} · upstream {}",
+        "Ferrum {} listening on http://{addr} · {} backend(s)",
         env!("CARGO_PKG_VERSION"),
-        state.upstream
+        state.backends.len()
     );
 
     axum::serve(
@@ -279,8 +314,8 @@ async fn security_headers(req: Request, next: Next) -> Response {
 
 // ───────────────────────────── AI gateway ───────────────────────────────
 
-/// Reverse proxy. The request (a small JSON body) is read into memory;
-/// the **response is never buffered** (SSE / live tokens).
+/// Reverse proxy. The request (a small JSON body) is held in memory so it can be
+/// replayed on failover; the **response is never buffered** (SSE / live tokens).
 async fn proxy(State(s): State<AppState>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, s.max_body).await {
@@ -292,59 +327,80 @@ async fn proxy(State(s): State<AppState>, req: Request) -> Response {
         .path_and_query()
         .map(|p| p.as_str())
         .unwrap_or("/");
-    let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
-        .unwrap_or(reqwest::Method::POST);
-    let mut rb = s
-        .client
-        .request(method, format!("{}{}", s.upstream, path_q));
 
-    // Header allow-list: the client's Authorization is never forwarded.
-    for name in [header::CONTENT_TYPE, header::ACCEPT] {
-        if let Some(v) = parts.headers.get(&name) {
-            rb = rb.header(name.as_str(), v.as_bytes());
-        }
-    }
-    if parts.method != Method::GET && parts.method != Method::HEAD {
-        rb = rb.body(bytes);
-    }
-    if let Some(k) = &s.upstream_key {
-        rb = rb.bearer_auth(&**k);
-    }
+    // Try order: round-robin, healthy backends first.
+    let n = s.backends.len();
+    let start = s.rr.fetch_add(1, Relaxed);
+    let now = s.now_ms();
+    let mut order: Vec<usize> = (0..n).map(|i| (start + i) % n).collect();
+    order.sort_by_key(|&i| s.backends[i].down_until.load(Relaxed) > now);
+    for (pos, &i) in order.iter().enumerate() {
+        let last = pos + 1 == order.len();
+        let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
+            .unwrap_or(reqwest::Method::POST);
+        let mut rb = s
+            .client
+            .request(method, format!("{}{}", s.backends[i].url, path_q));
 
-    match rb.send().await {
-        Ok(resp) => {
-            let mut out = Response::builder().status(resp.status().as_u16());
-            for name in [header::CONTENT_TYPE, header::CACHE_CONTROL] {
-                if let Some(v) = resp.headers().get(name.as_str()) {
-                    out = out.header(name, v.as_bytes());
-                }
+        // Header allow-list: the client's Authorization is never forwarded.
+        for name in [header::CONTENT_TYPE, header::ACCEPT] {
+            if let Some(v) = parts.headers.get(&name) {
+                rb = rb.header(name.as_str(), v.as_bytes());
             }
-            // Stop nginx and friends from buffering tokens.
-            out = out.header("x-accel-buffering", "no");
-            out.body(Body::from_stream(resp.bytes_stream()))
-                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
         }
-        Err(e) => {
-            warn!("upstream unreachable: {e}");
-            (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response()
+        if parts.method != Method::GET && parts.method != Method::HEAD {
+            rb = rb.body(bytes.clone());
+        }
+        if let Some(k) = &s.upstream_key {
+            rb = rb.bearer_auth(&**k);
+        }
+
+        match rb.send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if matches!(code, 502..=504) && !last {
+                    warn!(
+                        "backend {} returned {code}, failing over to the next one",
+                        s.backends[i].url
+                    );
+                    s.mark_down(i);
+                    continue;
+                }
+                let mut out = Response::builder().status(code);
+                for name in [header::CONTENT_TYPE, header::CACHE_CONTROL] {
+                    if let Some(v) = resp.headers().get(name.as_str()) {
+                        out = out.header(name, v.as_bytes());
+                    }
+                }
+                // Stop nginx and friends from buffering tokens.
+                out = out.header("x-accel-buffering", "no");
+                return out
+                    .body(Body::from_stream(resp.bytes_stream()))
+                    .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+            }
+            Err(e) => {
+                error!("backend {} unreachable: {e}", s.backends[i].url);
+                s.mark_down(i);
+            }
         }
     }
+    (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response()
 }
 
-/// Ready when the upstream answers.
+/// Ready when at least one backend answers.
 async fn ready(State(s): State<AppState>) -> StatusCode {
-    let ok = s
-        .client
-        .get(&*s.upstream)
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-        .is_ok();
-    if ok {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
+    for b in s.backends.iter() {
+        if s.client
+            .get(&b.url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .is_ok()
+        {
+            return StatusCode::OK;
+        }
     }
+    StatusCode::SERVICE_UNAVAILABLE
 }
 
 // ───────────────────────────── Utilities ────────────────────────────────
