@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo-wordmark.svg" alt="Ferrum" width="480"></p>
+
 # Ferrum
 
 A fast, secure and lightweight Rust web server with a built-in AI inference gateway.
