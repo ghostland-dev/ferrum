@@ -5,13 +5,14 @@
 //!   and **automatic failover** across several backends
 //! * Multiple API keys, checked in constant time
 //! * Per-IP rate limiting, size/time limits, load shedding
+//! * Prometheus metrics (`/metrics`) and a built-in dashboard (`/_ferrum`)
 //! * Graceful shutdown
 
 use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed},
         Arc,
     },
     time::{Duration, Instant},
@@ -49,6 +50,37 @@ struct Backend {
     down_until: AtomicU64,
 }
 
+struct Metrics {
+    started: Instant,
+    requests: AtomicU64,
+    proxied: AtomicU64,
+    upstream_errors: AtomicU64,
+    failovers: AtomicU64,
+    rate_limited: AtomicU64,
+    unauthorized: AtomicU64,
+    in_flight: AtomicI64,
+    next_id: AtomicU64,
+}
+
+impl Metrics {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            requests: AtomicU64::new(0),
+            proxied: AtomicU64::new(0),
+            upstream_errors: AtomicU64::new(0),
+            failovers: AtomicU64::new(0),
+            rate_limited: AtomicU64::new(0),
+            unauthorized: AtomicU64::new(0),
+            in_flight: AtomicI64::new(0),
+            next_id: AtomicU64::new(0),
+        }
+    }
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     client: reqwest::Client,
@@ -57,18 +89,15 @@ struct AppState {
     keys: Arc<Vec<Vec<u8>>>,
     upstream_key: Option<Arc<str>>,
     limiter: Arc<IpLimiter>,
-    started: Instant,
+    metrics: Arc<Metrics>,
     trust_proxy: bool,
     cooldown_ms: u64,
     max_body: usize,
 }
 
 impl AppState {
-    fn now_ms(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
-    }
     fn mark_down(&self, i: usize) {
-        let until = self.now_ms() + self.cooldown_ms;
+        let until = self.metrics.now_ms() + self.cooldown_ms;
         self.backends[i].down_until.store(until, Relaxed);
     }
 }
@@ -131,7 +160,7 @@ async fn main() {
         .map(|k| k.as_bytes().to_vec())
         .collect();
     if keys.is_empty() {
-        warn!("API_KEYS is not set: /v1/* is OPEN. Set it in production.");
+        warn!("API_KEYS is not set: /v1/*, /metrics and /_ferrum/stats are OPEN. Set it in production.");
     }
 
     let state = AppState {
@@ -150,7 +179,7 @@ async fn main() {
         limiter: Arc::new(RateLimiter::keyed(Quota::per_second(
             NonZeroU32::new(rps.max(1)).unwrap(),
         ))),
-        started: Instant::now(),
+        metrics: Arc::new(Metrics::new()),
         trust_proxy,
         cooldown_ms: cooldown * 1000,
         max_body,
@@ -169,6 +198,12 @@ async fn main() {
         });
     }
 
+    // Admin routes (API key required).
+    let admin = Router::new()
+        .route("/metrics", get(metrics))
+        .route("/_ferrum/stats", get(stats))
+        .layer(middleware::from_fn_with_state(state.clone(), auth));
+
     // AI gateway: API key + rate limit + long timeout (streamed generation).
     let api = Router::new()
         .route("/v1/*path", any(proxy))
@@ -185,8 +220,36 @@ async fn main() {
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(ready))
+        .route(
+            "/_ferrum",
+            get(|| async {
+                asset(
+                    "text/html; charset=utf-8",
+                    include_str!("../assets/dashboard.html"),
+                )
+            }),
+        )
+        .route(
+            "/_ferrum/dashboard.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../assets/dashboard.js"),
+                )
+            }),
+        )
+        .route(
+            "/_ferrum/logo.svg",
+            get(|| async { asset("image/svg+xml", include_str!("../assets/logo.svg")) }),
+        )
+        .route(
+            "/_ferrum/logo-wordmark.svg",
+            get(|| async { asset("image/svg+xml", include_str!("../assets/logo-wordmark.svg")) }),
+        )
+        .merge(admin)
         .merge(api)
         .fallback_service(static_files)
+        .layer(middleware::from_fn_with_state(state.clone(), track))
         .layer(middleware::from_fn(security_headers))
         .layer(
             ServiceBuilder::new()
@@ -204,7 +267,7 @@ async fn main() {
 
     let listener = TcpListener::bind(addr).await.expect("cannot bind address");
     info!(
-        "Ferrum {} listening on http://{addr} · {} backend(s)",
+        "Ferrum {} listening on http://{addr} · {} backend(s) · dashboard: /_ferrum",
         env!("CARGO_PKG_VERSION"),
         state.backends.len()
     );
@@ -219,7 +282,33 @@ async fn main() {
     info!("shutdown complete");
 }
 
+fn asset(content_type: &'static str, body: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 // ──────────────────────────────── Middlewares ───────────────────────────
+
+/// Counters + request id (`x-request-id`).
+async fn track(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let m = &s.metrics;
+    m.requests.fetch_add(1, Relaxed);
+    m.in_flight.fetch_add(1, Relaxed);
+    let id = format!("{:x}-{:x}", m.now_ms(), m.next_id.fetch_add(1, Relaxed));
+    let mut res = next.run(req).await;
+    m.in_flight.fetch_sub(1, Relaxed);
+    if let Ok(v) = HeaderValue::from_str(&id) {
+        res.headers_mut()
+            .insert(HeaderName::from_static("x-request-id"), v);
+    }
+    res
+}
 
 fn key_ok(keys: &[Vec<u8>], token: &[u8]) -> bool {
     // Check every key, without short-circuiting.
@@ -241,6 +330,7 @@ async fn auth(State(s): State<AppState>, req: Request, next: Next) -> Response {
             .map(|t| key_ok(&s.keys, t.as_bytes()))
             .unwrap_or(false);
         if !ok {
+            s.metrics.unauthorized.fetch_add(1, Relaxed);
             return (
                 StatusCode::UNAUTHORIZED,
                 [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -273,6 +363,7 @@ async fn rate_limit(
 ) -> Response {
     let ip = client_ip(s.trust_proxy, peer.ip(), req.headers());
     if s.limiter.check_key(&ip).is_err() {
+        s.metrics.rate_limited.fetch_add(1, Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, "1")],
@@ -331,9 +422,11 @@ async fn proxy(State(s): State<AppState>, req: Request) -> Response {
     // Try order: round-robin, healthy backends first.
     let n = s.backends.len();
     let start = s.rr.fetch_add(1, Relaxed);
-    let now = s.now_ms();
+    let now = s.metrics.now_ms();
     let mut order: Vec<usize> = (0..n).map(|i| (start + i) % n).collect();
     order.sort_by_key(|&i| s.backends[i].down_until.load(Relaxed) > now);
+
+    s.metrics.proxied.fetch_add(1, Relaxed);
     for (pos, &i) in order.iter().enumerate() {
         let last = pos + 1 == order.len();
         let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
@@ -364,6 +457,7 @@ async fn proxy(State(s): State<AppState>, req: Request) -> Response {
                         s.backends[i].url
                     );
                     s.mark_down(i);
+                    s.metrics.failovers.fetch_add(1, Relaxed);
                     continue;
                 }
                 let mut out = Response::builder().status(code);
@@ -381,6 +475,10 @@ async fn proxy(State(s): State<AppState>, req: Request) -> Response {
             Err(e) => {
                 error!("backend {} unreachable: {e}", s.backends[i].url);
                 s.mark_down(i);
+                s.metrics.upstream_errors.fetch_add(1, Relaxed);
+                if !last {
+                    s.metrics.failovers.fetch_add(1, Relaxed);
+                }
             }
         }
     }
@@ -401,6 +499,145 @@ async fn ready(State(s): State<AppState>) -> StatusCode {
         }
     }
     StatusCode::SERVICE_UNAVAILABLE
+}
+
+// ───────────────────────── Observability (admin) ────────────────────────
+
+fn json_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => o.push(' '),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+async fn stats(State(s): State<AppState>) -> Response {
+    let m = &s.metrics;
+    let now = m.now_ms();
+    let backends: Vec<String> = s
+        .backends
+        .iter()
+        .map(|b| {
+            format!(
+                r#"{{"url":"{}","up":{}}}"#,
+                json_escape(&b.url),
+                b.down_until.load(Relaxed) <= now
+            )
+        })
+        .collect();
+    let body = format!(
+        r#"{{"version":"{}","uptime_secs":{},"requests":{},"in_flight":{},"proxied":{},"upstream_errors":{},"failovers":{},"rate_limited":{},"unauthorized":{},"backends":[{}]}}"#,
+        env!("CARGO_PKG_VERSION"),
+        now / 1000,
+        m.requests.load(Relaxed),
+        m.in_flight.load(Relaxed).max(0),
+        m.proxied.load(Relaxed),
+        m.upstream_errors.load(Relaxed),
+        m.failovers.load(Relaxed),
+        m.rate_limited.load(Relaxed),
+        m.unauthorized.load(Relaxed),
+        backends.join(",")
+    );
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn prom(o: &mut String, name: &str, help: &str, kind: &str, v: i64) {
+    o.push_str(&format!(
+        "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {v}\n"
+    ));
+}
+
+/// Prometheus exposition format (no extra dependency).
+async fn metrics(State(s): State<AppState>) -> Response {
+    let m = &s.metrics;
+    let mut o = String::new();
+    prom(
+        &mut o,
+        "ferrum_requests_total",
+        "HTTP requests received",
+        "counter",
+        m.requests.load(Relaxed) as i64,
+    );
+    prom(
+        &mut o,
+        "ferrum_in_flight_requests",
+        "Requests in flight (until response headers)",
+        "gauge",
+        m.in_flight.load(Relaxed).max(0),
+    );
+    prom(
+        &mut o,
+        "ferrum_proxied_total",
+        "Requests sent to the AI gateway",
+        "counter",
+        m.proxied.load(Relaxed) as i64,
+    );
+    prom(
+        &mut o,
+        "ferrum_upstream_errors_total",
+        "Backend connection failures",
+        "counter",
+        m.upstream_errors.load(Relaxed) as i64,
+    );
+    prom(
+        &mut o,
+        "ferrum_failovers_total",
+        "Failovers to another backend",
+        "counter",
+        m.failovers.load(Relaxed) as i64,
+    );
+    prom(
+        &mut o,
+        "ferrum_rate_limited_total",
+        "Requests rejected (429)",
+        "counter",
+        m.rate_limited.load(Relaxed) as i64,
+    );
+    prom(
+        &mut o,
+        "ferrum_unauthorized_total",
+        "Requests rejected (401)",
+        "counter",
+        m.unauthorized.load(Relaxed) as i64,
+    );
+    prom(
+        &mut o,
+        "ferrum_uptime_seconds",
+        "Uptime",
+        "gauge",
+        (m.now_ms() / 1000) as i64,
+    );
+    o.push_str(
+        "# HELP ferrum_backend_up 1 if the backend is available\n# TYPE ferrum_backend_up gauge\n",
+    );
+    let now = m.now_ms();
+    for b in s.backends.iter() {
+        let up = (b.down_until.load(Relaxed) <= now) as u8;
+        o.push_str(&format!(
+            "ferrum_backend_up{{backend=\"{}\"}} {up}\n",
+            json_escape(&b.url)
+        ));
+    }
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        o,
+    )
+        .into_response()
 }
 
 // ───────────────────────────── Utilities ────────────────────────────────

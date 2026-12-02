@@ -1,0 +1,80 @@
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const NS = "http://www.w3.org/2000/svg";
+  let key = "";
+  try { key = sessionStorage.getItem("ferrum-key") || ""; } catch (_) {}
+  $("key").value = key;
+  $("key").addEventListener("input", (e) => {
+    key = e.target.value.trim();
+    try { sessionStorage.setItem("ferrum-key", key); } catch (_) {}
+    tick();
+  });
+
+  const hist = [];
+  let last = null;
+
+  const fmtUptime = (s) => {
+    const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+    return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m ${s % 60}s`;
+  };
+
+  function spark() {
+    const svg = $("spark");
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    if (hist.length < 2) return;
+    const max = Math.max(1, ...hist);
+    const pts = hist.map((v, i) => `${(i / 59) * 300},${85 - (v / max) * 78}`).join(" ");
+    const line = document.createElementNS(NS, "polyline");
+    line.setAttribute("points", pts);
+    line.setAttribute("fill", "none");
+    line.setAttribute("stroke", "#e2571c");
+    line.setAttribute("stroke-width", "2");
+    line.setAttribute("vector-effect", "non-scaling-stroke");
+    svg.appendChild(line);
+  }
+
+  function render(d) {
+    for (const f of ["requests", "in_flight", "proxied", "failovers", "upstream_errors", "rate_limited", "unauthorized"]) {
+      $(f).textContent = Number(d[f]).toLocaleString();
+    }
+    $("uptime").textContent = fmtUptime(d.uptime_secs);
+    if (last !== null) {
+      const dt = Math.max(1, d.uptime_secs - last.t);
+      const rps = Math.max(0, (d.requests - last.r) / dt);
+      $("rps").textContent = rps.toFixed(1);
+      hist.push(rps);
+      if (hist.length > 60) hist.shift();
+      spark();
+    }
+    last = { t: d.uptime_secs, r: d.requests };
+    const box = $("backends");
+    while (box.firstChild) box.removeChild(box.firstChild);
+    for (const b of d.backends) {
+      const row = document.createElement("div");
+      row.className = "be";
+      const dot = document.createElement("span");
+      dot.className = "dot" + (b.up ? "" : " down");
+      const label = document.createElement("span");
+      label.textContent = `${b.url}  ·  ${b.up ? "available" : "paused (failover)"}`;
+      row.append(dot, label);
+      box.appendChild(row);
+    }
+  }
+
+  async function tick() {
+    try {
+      const r = await fetch("/_ferrum/stats", {
+        cache: "no-store",
+        headers: key ? { Authorization: "Bearer " + key } : {},
+      });
+      if (r.status === 401) { $("status").textContent = "API key required or invalid"; return; }
+      render(await r.json());
+      $("status").textContent = "Online · refreshing every 2 s";
+    } catch (_) {
+      $("status").textContent = "Offline";
+    }
+  }
+  setInterval(tick, 2000);
+  tick();
+})();

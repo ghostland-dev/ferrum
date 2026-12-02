@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrum · Dashboard</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="/_ferrum/logo.svg" type="image/svg+xml">
+<style>
+:root{--bg:#fbf8f5;--card:#fff;--ink:#1d1a17;--mute:#6f665e;--line:#e8e0d8;--accent:#e2571c;--ok:#1a9d5a;--bad:#d1342f}
+@media (prefers-color-scheme:dark){:root{--bg:#14110f;--card:#1e1a17;--ink:#f3ede7;--mute:#a1968b;--line:#322c27;--accent:#ff8a4c;--ok:#3ccb85;--bad:#ff6b66}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:980px;margin:0 auto;padding:24px 16px 64px}
+header{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:24px}
+header img{width:48px;height:48px}
+header h1{font-size:22px;margin:0;flex:1}
+header h1 small{display:block;font-size:13px;font-weight:400;color:var(--mute)}
+input{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:inherit;min-width:220px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.card .k{font-size:12px;color:var(--mute);text-transform:uppercase;letter-spacing:.06em}
+.card .v{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums}
+h2{font-size:14px;color:var(--mute);text-transform:uppercase;letter-spacing:.06em;margin:28px 0 10px}
+.spark{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
+.spark svg{width:100%;height:90px;display:block}
+.be{display:flex;align-items:center;gap:10px;padding:10px 14px;margin-bottom:8px;background:var(--card);border:1px solid var(--line);border-radius:10px;font-family:ui-monospace,Menlo,monospace;font-size:13px}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--ok)}
+.dot.down{background:var(--bad)}
+#status{color:var(--mute);font-size:13px}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="/_ferrum/logo.svg" alt="Ferrum">
+    <h1>Ferrum <small id="status">Connecting…</small></h1>
+    <input id="key" type="password" placeholder="API key (if enabled)" autocomplete="off">
+  </header>
+  <div class="grid">
+    <div class="card"><div class="k">Uptime</div><div class="v" id="uptime">–</div></div>
+    <div class="card"><div class="k">Requests</div><div class="v" id="requests">–</div></div>
+    <div class="card"><div class="k">Req/s</div><div class="v" id="rps">–</div></div>
+    <div class="card"><div class="k">In flight</div><div class="v" id="in_flight">–</div></div>
+    <div class="card"><div class="k">AI proxied</div><div class="v" id="proxied">–</div></div>
+    <div class="card"><div class="k">Failovers</div><div class="v" id="failovers">–</div></div>
+    <div class="card"><div class="k">Upstream errors</div><div class="v" id="upstream_errors">–</div></div>
+    <div class="card"><div class="k">Rate limited (429)</div><div class="v" id="rate_limited">–</div></div>
+    <div class="card"><div class="k">Unauthorized (401)</div><div class="v" id="unauthorized">–</div></div>
+  </div>
+  <h2>Throughput</h2>
+  <div class="spark"><svg id="spark" viewBox="0 0 300 90" preserveAspectRatio="none"></svg></div>
+  <h2>AI backends</h2>
+  <div id="backends"></div>
+</main>
+<script src="/_ferrum/dashboard.js"></script>
+</body>
+</html>
