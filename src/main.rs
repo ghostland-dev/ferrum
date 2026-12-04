@@ -6,7 +6,7 @@
 //! * Multiple API keys, checked in constant time
 //! * Per-IP rate limiting, size/time limits, load shedding
 //! * Prometheus metrics (`/metrics`) and a built-in dashboard (`/_ferrum`)
-//! * Graceful shutdown
+//! * Built-in `--healthcheck` (distroless Docker images), graceful shutdown
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -133,6 +133,15 @@ async fn main() {
     let addr: SocketAddr = env_or("BIND", "0.0.0.0:8080")
         .parse()
         .expect("invalid BIND");
+
+    match std::env::args().nth(1).as_deref() {
+        Some("--healthcheck") => std::process::exit(if healthcheck(addr) { 0 } else { 1 }),
+        Some("--version") => {
+            println!("ferrum {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        _ => {}
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(env_or("RUST_LOG", "info"))
@@ -641,6 +650,24 @@ async fn metrics(State(s): State<AppState>) -> Response {
 }
 
 // ───────────────────────────── Utilities ────────────────────────────────
+
+/// `ferrum --healthcheck`: local probe for Docker HEALTHCHECK (distroless, no curl).
+fn healthcheck(addr: SocketAddr) -> bool {
+    use std::io::{Read, Write};
+    let target = SocketAddr::new(IpAddr::from([127, 0, 0, 1]), addr.port());
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&target, Duration::from_secs(2)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    if s.write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = String::new();
+    let _ = s.read_to_string(&mut buf);
+    buf.starts_with("HTTP/1.0 200") || buf.starts_with("HTTP/1.1 200")
+}
 
 async fn shutdown_signal() {
     let ctrl_c = async { signal::ctrl_c().await.expect("ctrl-c handler") };
