@@ -683,3 +683,46 @@ async fn shutdown_signal() {
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
     info!("graceful shutdown in progress…");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_keys_multiple() {
+        let keys = vec![b"alpha".to_vec(), b"beta".to_vec()];
+        assert!(key_ok(&keys, b"beta"));
+        assert!(key_ok(&keys, b"alpha"));
+        assert!(!key_ok(&keys, b"alph"));
+        assert!(!key_ok(&keys, b""));
+        assert!(!key_ok(&[], b"x"));
+    }
+
+    #[test]
+    fn client_ip_forwarded_only_when_trusted() {
+        let peer: IpAddr = "10.0.0.1".parse().unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.7, 10.0.0.2"),
+        );
+        assert_eq!(client_ip(false, peer, &h), peer);
+        assert_eq!(
+            client_ip(true, peer, &h),
+            "203.0.113.7".parse::<IpAddr>().unwrap()
+        );
+        h.insert("x-forwarded-for", HeaderValue::from_static("garbage"));
+        assert_eq!(client_ip(true, peer, &h), peer);
+    }
+
+    #[test]
+    fn json_escape_works() {
+        assert_eq!(json_escape(r#"a"b\c"#), r#"a\"b\\c"#);
+    }
+
+    #[test]
+    fn list_parsing() {
+        let v: Vec<_> = split_list(" a, b ,,c ").collect();
+        assert_eq!(v, ["a", "b", "c"]);
+    }
+}
