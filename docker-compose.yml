@@ -1,0 +1,21 @@
+services:
+  ferrum:
+    build: .
+    ports: ["8080:8080"]
+    environment:
+      API_KEYS: ${API_KEYS:?set API_KEYS (openssl rand -hex 32)}
+      UPSTREAM_URLS: http://ollama:11434
+    volumes: ["./public:/public:ro"]
+    depends_on: [ollama]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama
+    volumes: ["ollama:/root/.ollama"]   # no published port: reachable only through Ferrum
+    restart: unless-stopped
+
+volumes:
+  ollama: {}
