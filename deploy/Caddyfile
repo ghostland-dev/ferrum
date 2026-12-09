@@ -1,0 +1,10 @@
+# Automatic HTTPS in front of Ferrum (run it with BIND=127.0.0.1:8080 TRUST_PROXY=true)
+ai.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8080 {
+		flush_interval -1      # no buffering: tokens are sent as they arrive
+		transport http {
+			response_header_timeout 300s
+		}
+	}
+}

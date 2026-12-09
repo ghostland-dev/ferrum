@@ -1,0 +1,26 @@
+[Unit]
+Description=Ferrum - web server and AI gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ferrum
+EnvironmentFile=/etc/ferrum/ferrum.env
+Environment=PUBLIC_DIR=/var/www/ferrum
+ExecStart=/usr/local/bin/ferrum
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
