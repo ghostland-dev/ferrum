@@ -1,0 +1,38 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. UPSTREAM_URLS=... ./ferrum
+        2. curl ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Ferrum version
+      placeholder: output of `ferrum --version`
+    validations:
+      required: true
+  - type: input
+    id: backend
+    attributes:
+      label: AI backend
+      placeholder: Ollama 0.5, vLLM 0.7, llama.cpp server...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Run with `RUST_LOG=debug`. Remove any API key before pasting.
+      render: text

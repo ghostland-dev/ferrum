@@ -1,0 +1,21 @@
+# Security policy
+
+## Supported versions
+
+| Version | Supported |
+|---|---|
+| 0.2.x | ✅ |
+| < 0.2 | ❌ |
+
+## Reporting a vulnerability
+
+Please **do not open a public issue** for security problems.
+
+Use GitHub's private vulnerability reporting: go to the repository's **Security** tab and click
+**Report a vulnerability**. Include the affected version, a description of the issue and, if possible,
+steps to reproduce it.
+
+You should get a first answer within a week. Once a fix is released, the advisory is published with credit
+to the reporter, unless you prefer to stay anonymous.
+
+For the threat model and hardening checklist, see [docs/SECURITY.md](../docs/SECURITY.md).
