@@ -161,6 +161,7 @@ h2 { font-size: clamp(28px, 3.4vw, 40px); letter-spacing: -.02em; margin-bottom:
 
 /* quick start */
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 48px; }
+.two > div, .uc > div, .cfg > *, .sim > * { min-width: 0; }
 .steps { padding-left: 22px; margin: 20px 0 0; }
 .steps li { margin-bottom: 18px; color: var(--mute); }
 .steps li b { color: var(--ink); }
@@ -188,7 +189,7 @@ h2 { font-size: clamp(28px, 3.4vw, 40px); letter-spacing: -.02em; margin-bottom:
 .cmp td:not(:first-child), .cmp th:not(:first-child) { text-align: center; }
 .cmp th.us, .cmp td.us { background: color-mix(in srgb, var(--accent) 8%, var(--card)); }
 .cmp th.us { color: var(--accent-ink); }
-.y { color: var(--ok); font-weight: 800; } .p { color: var(--warn); font-weight: 800; } .n { color: var(--mute); }
+.y { color: var(--ok); font-weight: 800; } .p { color: var(--warn); font-weight: 800; font-size: 1.25em; line-height: 1; } .n { color: var(--mute); }
 .callout { margin-top: 22px; background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 10px; padding: 16px 20px; color: var(--mute); }
 .callout b { color: var(--ink); }
 
