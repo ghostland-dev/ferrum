@@ -2,6 +2,7 @@
 name = "ferrum"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Fast, secure and lightweight Rust web server with a built-in AI inference gateway"
 repository = "https://github.com/ghostland-dev/ferrum"
 homepage = "https://ghostland-dev.github.io/ferrum/"
