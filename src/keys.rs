@@ -30,6 +30,9 @@ pub enum Role {
 pub struct KeyStats {
     pub requests: AtomicU64,
     pub rate_limited: AtomicU64,
+    /// Tokens reported by backends for this key's requests.
+    pub prompt_tokens: AtomicU64,
+    pub completion_tokens: AtomicU64,
 }
 
 #[derive(Clone)]

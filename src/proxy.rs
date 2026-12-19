@@ -16,22 +16,31 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::{stream::BoxStream, Stream, StreamExt};
-use tracing::{error, warn};
+use serde::Deserialize;
+use tracing::{error, field::Empty, info_span, warn, Span};
 
 use crate::{
-    app::{AppState, Caller, LogBackend, LogCache, RequestId},
-    backends::Backend,
+    app::{AppState, Caller, LogBackend, LogCache, LogModel, RequestId},
+    backends::{Backend, GroupStats},
     cache::{Cache, CacheKey},
+    keys::KeyStats,
+    telemetry,
+    usage::Tail,
 };
 
 /// Wraps a backend's body stream: keeps per-backend and global gauges accurate until the
-/// stream ends (or the client disconnects) and feeds the cache when the response is cacheable.
+/// stream ends (or the client disconnects), feeds the cache when the response is cacheable,
+/// and reads the token usage at the end of successful responses.
 struct Tracked {
     inner: BoxStream<'static, reqwest::Result<Bytes>>,
     state: AppState,
     backend: Arc<Backend>,
+    group: Arc<GroupStats>,
+    key: Option<Arc<KeyStats>>,
     start: Instant,
     tee: Option<(CacheKey, Option<String>, Vec<u8>)>,
+    tail: Option<Tail>,
+    span: Span,
     done: bool,
     failed: bool,
 }
@@ -50,6 +59,9 @@ impl Stream for Tracked {
                     } else {
                         buf.extend_from_slice(&chunk);
                     }
+                }
+                if let Some(t) = &mut this.tail {
+                    t.push(&chunk);
                 }
                 Poll::Ready(Some(Ok(chunk)))
             }
@@ -74,13 +86,56 @@ impl Drop for Tracked {
         self.backend.duration.observe(self.start.elapsed());
         if self.failed {
             self.backend.errors.inc();
+            self.span.record("otel.status_code", "ERROR");
+            self.span.record("error.type", "stream_interrupted");
         }
-        if self.done {
-            if let (Some((k, ct, buf)), Some(cache)) = (self.tee.take(), &self.state.cache) {
-                cache.put(k, ct, Bytes::from(buf));
+        if !self.done {
+            return;
+        }
+        if let Some(u) = self.tail.as_ref().and_then(Tail::usage) {
+            self.backend.tokens.add(u.prompt, u.completion);
+            self.group.tokens.add(u.prompt, u.completion);
+            if let Some(k) = &self.key {
+                k.prompt_tokens.fetch_add(u.prompt, Relaxed);
+                k.completion_tokens.fetch_add(u.completion, Relaxed);
             }
+            self.span.record("gen_ai.usage.input_tokens", u.prompt);
+            self.span.record("gen_ai.usage.output_tokens", u.completion);
+        }
+        if let (Some((k, ct, buf)), Some(cache)) = (self.tee.take(), &self.state.cache) {
+            cache.put(k, ct, Bytes::from(buf));
         }
     }
+}
+
+#[derive(Deserialize)]
+struct ModelField {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+/// The top-level `model` field of a JSON request body, if any.
+fn model_of(body: &[u8]) -> Option<String> {
+    if body.first().map(|b| b.is_ascii_whitespace() || *b == b'{') != Some(true) {
+        return None;
+    }
+    serde_json::from_slice::<ModelField>(body)
+        .ok()
+        .and_then(|m| m.model)
+        .filter(|m| !m.is_empty() && m.len() <= 256)
+}
+
+fn model_not_found(model: &str) -> Response {
+    let body = format!(
+        r#"{{"error":{{"message":"model {} is not served here","type":"invalid_request_error","code":"model_not_found"}}}}"#,
+        crate::metrics::json_escape(&format!("{model:?}"))
+    );
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
 }
 
 fn cached_response(e: crate::cache::Entry) -> Response {
@@ -110,11 +165,21 @@ pub async fn proxy(State(s): State<AppState>, req: Request) -> Response {
         .map(|p| p.as_str())
         .unwrap_or("/");
     let request_id = parts.extensions.get::<RequestId>().map(|r| r.0.clone());
-    let scope = parts
-        .extensions
-        .get::<Caller>()
-        .map(|c| c.0.name.clone())
+    let caller = parts.extensions.get::<Caller>().map(|c| c.0.clone());
+    let scope = caller
+        .as_ref()
+        .map(|c| c.name.clone())
         .unwrap_or_else(|| Arc::from("anonymous"));
+    let model = (parts.method == Method::POST)
+        .then(|| model_of(&bytes))
+        .flatten();
+    let Some(group) = s.pool.select(model.as_deref()) else {
+        let mut r = model_not_found(model.as_deref().unwrap_or_default());
+        if let Some(m) = model {
+            r.extensions_mut().insert(LogModel(m.into()));
+        }
+        return r;
+    };
 
     let cache_key = match &s.cache {
         Some(_) if parts.method == Method::POST || parts.method == Method::GET => {
@@ -122,16 +187,24 @@ pub async fn proxy(State(s): State<AppState>, req: Request) -> Response {
         }
         _ => None,
     };
+    let log_model = |mut r: Response| {
+        if let Some(m) = &model {
+            r.extensions_mut().insert(LogModel(m.as_str().into()));
+        }
+        r
+    };
     if let (Some(k), Some(cache)) = (&cache_key, &s.cache) {
         if let Some(hit) = cache.get(k) {
             s.metrics.cache_hits.inc();
-            return cached_response(hit);
+            return log_model(cached_response(hit));
         }
         s.metrics.cache_misses.inc();
     }
 
     s.metrics.proxied.inc();
-    let order = s.pool.order();
+    group.stats.requests.inc();
+    let order = s.pool.order_in(&group);
+    let tracing_on = s.cfg.otel_endpoint.is_some();
     let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::POST);
 
@@ -140,6 +213,27 @@ pub async fn proxy(State(s): State<AppState>, req: Request) -> Response {
         b.requests.inc();
         b.active.fetch_add(1, Relaxed);
         let t0 = Instant::now();
+        let span = if tracing_on {
+            info_span!(
+                target: telemetry::TARGET,
+                "upstream",
+                otel.name = %format!("{} {}", parts.method, group.name),
+                otel.kind = "client",
+                otel.status_code = Empty,
+                error.type = Empty,
+                http.request.method = %parts.method,
+                http.response.status_code = Empty,
+                url.full = %format!("{}{}", b.url, parts.uri.path()),
+                server.address = %b.url,
+                gen_ai.request.model = model.as_deref().unwrap_or_default(),
+                gen_ai.usage.input_tokens = Empty,
+                gen_ai.usage.output_tokens = Empty,
+                ferrum.route = %group.name,
+                ferrum.attempt = pos + 1,
+            )
+        } else {
+            Span::none()
+        };
 
         let mut rb = s
             .client
@@ -153,6 +247,9 @@ pub async fn proxy(State(s): State<AppState>, req: Request) -> Response {
         if let Some(id) = &request_id {
             rb = rb.header("x-request-id", &**id);
         }
+        for (k, v) in telemetry::headers_for(&span) {
+            rb = rb.header(k.as_str(), v.as_bytes());
+        }
         if parts.method != Method::GET && parts.method != Method::HEAD {
             rb = rb.body(bytes.clone());
         }
@@ -164,6 +261,11 @@ pub async fn proxy(State(s): State<AppState>, req: Request) -> Response {
             Ok(resp) => {
                 b.ttfb.observe(t0.elapsed());
                 let code = resp.status().as_u16();
+                span.record("http.response.status_code", code);
+                if code >= 500 {
+                    span.record("otel.status_code", "ERROR");
+                    span.record("error.type", code);
+                }
                 if matches!(code, 502..=504) && !last {
                     warn!(
                         "backend {} returned {code}, failing over to the next one",
@@ -208,8 +310,12 @@ pub async fn proxy(State(s): State<AppState>, req: Request) -> Response {
                     inner: resp.bytes_stream().boxed(),
                     state: s.clone(),
                     backend: b.clone(),
+                    group: group.stats.clone(),
+                    key: caller.as_ref().map(|c| c.stats.clone()),
                     start: t0,
                     tee,
+                    tail: (200..300).contains(&code).then(Tail::default),
+                    span,
                     done: false,
                     failed: false,
                 };
@@ -220,9 +326,14 @@ pub async fn proxy(State(s): State<AppState>, req: Request) -> Response {
                 if cache_key.is_some() {
                     res.extensions_mut().insert(LogCache("miss"));
                 }
-                return res;
+                return log_model(res);
             }
             Err(e) => {
+                span.record("otel.status_code", "ERROR");
+                span.record(
+                    "error.type",
+                    if e.is_timeout() { "timeout" } else { "connect" },
+                );
                 error!("backend {} unreachable: {e}", b.url);
                 b.errors.inc();
                 b.active.fetch_sub(1, Relaxed);
@@ -234,5 +345,26 @@ pub async fn proxy(State(s): State<AppState>, req: Request) -> Response {
             }
         }
     }
-    (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response()
+    log_model((StatusCode::BAD_GATEWAY, "upstream unavailable").into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_of;
+
+    #[test]
+    fn reads_only_the_top_level_model() {
+        assert_eq!(
+            model_of(br#"{"model":"llama3:8b","messages":[]}"#).as_deref(),
+            Some("llama3:8b")
+        );
+        assert_eq!(
+            model_of(br#" {"messages":[{"model":"nested"}],"model":"top"}"#).as_deref(),
+            Some("top")
+        );
+        assert_eq!(model_of(br#"{"messages":[{"model":"nested"}]}"#), None);
+        assert_eq!(model_of(br#"{"model":42}"#), None);
+        assert_eq!(model_of(b"not json"), None);
+        assert_eq!(model_of(b""), None);
+    }
 }

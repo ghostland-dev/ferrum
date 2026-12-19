@@ -2,11 +2,12 @@
 //!
 //! * Static files with SPA fallback (gzip / brotli / zstd)
 //! * `/v1/*`: streaming AI reverse proxy with round-robin or least-connections balancing,
-//!   automatic failover and active health checks
+//!   automatic failover, active health checks and routing by model name
 //! * API keys (hashed, named, per-key quotas, admin role), reloaded without restart
 //! * Per-IP rate limiting, shared across instances through Redis when configured
-//! * Native HTTPS (rustls) with certificate reload, HTTP/2
-//! * Prometheus metrics with latency histograms, JSON access logs, built-in dashboard
+//! * Native HTTPS (rustls) with certificate reload or automatic certificates (ACME), HTTP/2
+//! * Prometheus metrics with latency histograms and token usage, JSON access logs,
+//!   OpenTelemetry traces, built-in dashboard
 //! * Graceful draining for rolling deployments, built-in `--healthcheck`
 
 mod app;
@@ -17,6 +18,8 @@ mod keys;
 mod limits;
 mod metrics;
 mod proxy;
+mod telemetry;
+mod usage;
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -32,8 +35,8 @@ use tracing::{error, info, warn};
 
 use crate::{
     app::{AppState, Shared},
-    backends::Pool,
-    config::{split_list, validate_upstream, Config, LogFormat},
+    backends::{parse_routes, Pool, RouteDef},
+    config::{split_list, validate_upstream, Config},
     keys::{KeyStore, Registry, Role},
     limits::Limits,
     metrics::Metrics,
@@ -159,6 +162,19 @@ fn load_upstreams(cfg: &Config) -> Result<Vec<String>, Vec<String>> {
     }
 }
 
+fn load_routes(cfg: &Config) -> Result<Vec<RouteDef>, Vec<String>> {
+    let Some(path) = &cfg.model_routes_file else {
+        return Ok(cfg.model_routes.clone());
+    };
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| vec![format!("MODEL_ROUTES_FILE {}: {e}", path.display())])?;
+    parse_routes(&text).map_err(|errs| {
+        errs.into_iter()
+            .map(|e| format!("MODEL_ROUTES_FILE: {e}"))
+            .collect()
+    })
+}
+
 fn check_config() -> ExitCode {
     let mut errors = Vec::new();
     match Config::from_env() {
@@ -170,6 +186,14 @@ fn check_config() -> ExitCode {
             }
             if let Err(e) = load_upstreams(&cfg) {
                 errors.extend(e);
+            }
+            if let Err(e) = load_routes(&cfg) {
+                errors.extend(e);
+            }
+            if let Some(p) = &cfg.acme_ca_file {
+                if let Err(e) = acme_client_config(p) {
+                    errors.push(e);
+                }
             }
             for p in [&cfg.tls_cert, &cfg.tls_key].into_iter().flatten() {
                 if let Err(e) = std::fs::metadata(p) {
@@ -206,6 +230,18 @@ fn warnings(cfg: &Config, keys: &KeyStore) -> Vec<String> {
     if !keys.has_admin && !keys.is_empty() {
         w.push("no admin key: every API key can read /metrics and /_ferrum/stats (set ADMIN_KEYS to separate them)".into());
     }
+    if cfg.model_routes_strict && cfg.model_routes.is_empty() && cfg.model_routes_file.is_none() {
+        w.push("MODEL_ROUTES_STRICT=true without model routes: every request that names a model will get 404".into());
+    }
+    if cfg.acme() && cfg.bind.port() != 443 {
+        w.push(format!(
+            "ACME_DOMAINS is set but Ferrum listens on port {}: the certificate authority connects to port 443, so forward 443 to this port",
+            cfg.bind.port()
+        ));
+    }
+    if cfg.acme() && cfg.acme_directory.contains("letsencrypt.org") && cfg.acme_contact.is_empty() {
+        w.push("ACME_CONTACT is empty: Let's Encrypt can't warn you about expiring certificates or problems".into());
+    }
     if cfg.cors_origins.iter().any(|o| o == "*") {
         w.push(
             "CORS_ALLOWED_ORIGINS=* lets any website call /v1/* from a browser that holds a key"
@@ -213,16 +249,6 @@ fn warnings(cfg: &Config, keys: &KeyStore) -> Vec<String> {
         );
     }
     w
-}
-
-fn init_logs(format: LogFormat) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let b = tracing_subscriber::fmt().with_env_filter(filter);
-    match format {
-        LogFormat::Json => b.json().flatten_event(true).with_current_span(false).init(),
-        LogFormat::Text => b.init(),
-    }
 }
 
 async fn serve() -> ExitCode {
@@ -236,14 +262,30 @@ async fn serve() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    init_logs(cfg.log_format);
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let instance = app::instance_id();
+    let tracer = match telemetry::init(&cfg, &instance) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = run(cfg, instance).await;
+    telemetry::shutdown(tracer);
+    code
+}
 
+async fn run(cfg: Config, instance: String) -> ExitCode {
     let registry = Registry::default();
-    let (keys, upstreams) = match (load_keys(&cfg, &registry), load_upstreams(&cfg)) {
-        (Ok(k), Ok(u)) => (k, u),
-        (k, u) => {
-            for e in k.err().into_iter().chain(u.err()).flatten() {
+    let (keys, upstreams, routes) = match (
+        load_keys(&cfg, &registry),
+        load_upstreams(&cfg),
+        load_routes(&cfg),
+    ) {
+        (Ok(k), Ok(u), Ok(r)) => (k, u, r),
+        (k, u, r) => {
+            for e in k.err().into_iter().chain(u.err()).chain(r.err()).flatten() {
                 error!("{e}");
             }
             return ExitCode::FAILURE;
@@ -266,7 +308,14 @@ async fn serve() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let pool = Arc::new(Pool::new(upstreams, cfg.lb, cfg.cooldown, metrics.started));
+    let pool = Arc::new(Pool::new(
+        upstreams,
+        routes,
+        cfg.lb,
+        cfg.cooldown,
+        metrics.started,
+        cfg.model_routes_strict,
+    ));
     let limits = Arc::new(Limits::new(
         cfg.rate_limit_rps,
         cfg.redis_prefix.clone(),
@@ -309,6 +358,18 @@ async fn serve() -> ExitCode {
         _ => None,
     };
 
+    let acme = if cfg.acme() {
+        match acme_acceptor(&cfg) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                error!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
     let state: AppState = Arc::new(Shared::new(
         cfg.clone(),
         client,
@@ -317,6 +378,7 @@ async fn serve() -> ExitCode {
         registry,
         limits,
         metrics,
+        instance,
     ));
     spawn_reloader(state.clone(), tls.clone());
 
@@ -324,24 +386,37 @@ async fn serve() -> ExitCode {
     tokio::spawn(shutdown(state.clone(), handle.clone()));
 
     info!(
-        "Ferrum {} listening on {}://{} with {} backend(s), {} key(s), dashboard {}",
+        "Ferrum {} listening on {}://{} with {} backend(s), {} model route(s), {} key(s), dashboard {}{}",
         env!("CARGO_PKG_VERSION"),
-        if tls.is_some() { "https" } else { "http" },
+        if cfg.tls() { "https" } else { "http" },
         cfg.bind,
         state.pool.all().len(),
+        state.pool.groups().len() - 1,
         state.keys.load().entries.len(),
-        if cfg.dashboard { "at /_ferrum" } else { "off" }
+        if cfg.dashboard { "at /_ferrum" } else { "off" },
+        if cfg.otel_endpoint.is_some() {
+            ", OpenTelemetry tracing on"
+        } else {
+            ""
+        }
     );
 
     let svc = app::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
-    let result = match tls {
-        Some(t) => {
+    let result = match (tls, acme) {
+        (Some(t), _) => {
             axum_server::bind_rustls(cfg.bind, t)
                 .handle(handle)
                 .serve(svc)
                 .await
         }
-        None => axum_server::bind(cfg.bind).handle(handle).serve(svc).await,
+        (None, Some(a)) => {
+            axum_server::bind(cfg.bind)
+                .acceptor(a)
+                .handle(handle)
+                .serve(svc)
+                .await
+        }
+        (None, None) => axum_server::bind(cfg.bind).handle(handle).serve(svc).await,
     };
     match result {
         Ok(()) => {
@@ -355,6 +430,83 @@ async fn serve() -> ExitCode {
     }
 }
 
+/// Rustls client configuration that trusts only the CA in `path`, for private ACME servers
+/// (step-ca, an internal Boulder, Pebble in tests).
+fn acme_client_config(path: &Path) -> Result<Arc<rustls::ClientConfig>, String> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    let mut roots = rustls::RootCertStore::empty();
+    let certs = CertificateDer::pem_file_iter(path)
+        .map_err(|e| format!("ACME_CA_FILE {}: {e}", path.display()))?;
+    for c in certs {
+        let c = c.map_err(|e| format!("ACME_CA_FILE {}: {e}", path.display()))?;
+        roots
+            .add(c)
+            .map_err(|e| format!("ACME_CA_FILE {}: {e}", path.display()))?;
+    }
+    if roots.is_empty() {
+        return Err(format!(
+            "ACME_CA_FILE {}: no certificate found",
+            path.display()
+        ));
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+/// Automatic certificates: answers the TLS-ALPN-01 challenge on the HTTPS port itself, keeps
+/// the account and certificates in `ACME_CACHE_DIR`, and renews them before they expire.
+fn acme_acceptor(cfg: &Config) -> Result<tokio_rustls_acme::axum::AxumAcceptor, String> {
+    use tokio_rustls_acme::{caches::DirCache, AcmeConfig};
+    std::fs::create_dir_all(&cfg.acme_cache).map_err(|e| {
+        format!(
+            "ACME_CACHE_DIR {}: {e} (it must be writable and persistent)",
+            cfg.acme_cache.display()
+        )
+    })?;
+    let base = match &cfg.acme_ca_file {
+        Some(p) => {
+            AcmeConfig::new_with_client_tls_config(&cfg.acme_domains, acme_client_config(p)?)
+        }
+        None => AcmeConfig::new_with_crypto_provider(
+            &cfg.acme_domains,
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        ),
+    };
+    let mut state = base
+        .contact(&cfg.acme_contact)
+        .cache(DirCache::new(cfg.acme_cache.clone()))
+        .directory(&cfg.acme_directory)
+        .state();
+    let mut server = rustls::ServerConfig::builder_with_provider(state.crypto_provider())
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_cert_resolver(state.resolver());
+    server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = state.axum_acceptor(Arc::new(server));
+    let domains = cfg.acme_domains.join(", ");
+    tokio::spawn(async move {
+        use futures_util::StreamExt;
+        use tokio_rustls_acme::EventOk;
+        while let Some(event) = state.next().await {
+            match event {
+                Ok(EventOk::DeployedNewCert) => info!("certificate issued for {domains}"),
+                Ok(EventOk::DeployedCachedCert) => {
+                    info!("certificate for {domains} loaded from the cache")
+                }
+                Ok(_) => {}
+                Err(e) => error!("automatic certificate for {domains}: {e}"),
+            }
+        }
+    });
+    Ok(acceptor)
+}
+
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
@@ -364,6 +516,7 @@ fn spawn_reloader(s: AppState, tls: Option<RustlsConfig>) {
     let files: Vec<PathBuf> = [
         &s.cfg.api_keys_file,
         &s.cfg.upstreams_file,
+        &s.cfg.model_routes_file,
         &s.cfg.tls_cert,
         &s.cfg.tls_key,
     ]
@@ -439,6 +592,19 @@ async fn reload(s: &Shared, tls: Option<&RustlsConfig>) {
             }
         }
     }
+    if s.cfg.model_routes_file.is_some() {
+        match load_routes(&s.cfg) {
+            Ok(r) => {
+                s.pool.reload_routes(r);
+            }
+            Err(errs) => {
+                ok = false;
+                for e in errs {
+                    error!("model routes not reloaded, keeping the previous ones: {e}");
+                }
+            }
+        }
+    }
     if let (Some(t), Some(c), Some(k)) = (tls, &s.cfg.tls_cert, &s.cfg.tls_key) {
         match t.reload_from_pem_file(c, k).await {
             Ok(()) => info!("TLS certificate reloaded"),
@@ -502,16 +668,23 @@ async fn healthcheck() -> ExitCode {
         ip => ip,
     };
     let scheme = if cfg.tls() { "https" } else { "http" };
-    let url = format!(
-        "{scheme}://{}/healthz",
-        SocketAddr::new(ip, cfg.bind.port())
-    );
+    let addr = SocketAddr::new(ip, cfg.bind.port());
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Local probe of our own server: its certificate is issued for the public name, not 127.0.0.1.
-    let client = reqwest::Client::builder()
+    let mut client = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
-        .timeout(Duration::from_secs(3))
-        .build();
+        .timeout(Duration::from_secs(3));
+    // With automatic certificates the server picks the certificate by name (SNI), so call it by
+    // its domain name, resolved to the local address.
+    let host = match cfg.acme_domains.first() {
+        Some(d) => {
+            client = client.resolve(d, addr);
+            format!("{d}:{}", addr.port())
+        }
+        None => addr.to_string(),
+    };
+    let url = format!("{scheme}://{host}/healthz");
+    let client = client.build();
     match client {
         Ok(c) => match c.get(url).send().await {
             Ok(r) if r.status().is_success() => ExitCode::SUCCESS,

@@ -5,6 +5,8 @@
 
 use std::{fmt::Write as _, net::SocketAddr, path::PathBuf, str::FromStr, time::Duration};
 
+use crate::backends::{parse_routes, RouteDef};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LbStrategy {
     RoundRobin,
@@ -35,6 +37,9 @@ pub struct Config {
     pub health_interval: Option<Duration>,
     pub health_path: String,
     pub health_timeout: Duration,
+    pub model_routes: Vec<RouteDef>,
+    pub model_routes_file: Option<PathBuf>,
+    pub model_routes_strict: bool,
 
     // Access control
     pub api_keys: Vec<String>,
@@ -66,6 +71,18 @@ pub struct Config {
     pub csp: Option<String>,
     pub hsts_max_age: u64,
 
+    // Automatic certificates
+    pub acme_domains: Vec<String>,
+    pub acme_contact: Vec<String>,
+    pub acme_cache: PathBuf,
+    pub acme_directory: String,
+    pub acme_ca_file: Option<PathBuf>,
+
+    // OpenTelemetry
+    pub otel_endpoint: Option<String>,
+    pub otel_service_name: String,
+    pub otel_sample_ratio: f64,
+
     // Operations
     pub log_format: LogFormat,
     pub access_log: bool,
@@ -73,6 +90,9 @@ pub struct Config {
     pub shutdown_timeout: Duration,
     pub reload_interval: Duration,
 }
+
+pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
+pub const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 
 pub const DEFAULT_CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -238,6 +258,85 @@ impl Config {
             health_path.insert(0, '/');
         }
 
+        let model_routes_file = e.path("MODEL_ROUTES_FILE");
+        let model_routes = match e.raw("MODEL_ROUTES") {
+            Some(_) if model_routes_file.is_some() => {
+                e.errors
+                    .push("set either MODEL_ROUTES or MODEL_ROUTES_FILE, not both".into());
+                Vec::new()
+            }
+            Some(text) => parse_routes(&text).unwrap_or_else(|errs| {
+                e.errors
+                    .extend(errs.into_iter().map(|x| format!("MODEL_ROUTES: {x}")));
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
+
+        let acme_domains = list(&e, &["ACME_DOMAINS"]);
+        for d in &acme_domains {
+            let ok = d.len() <= 253
+                && d.contains('.')
+                && d.split('.').all(|l| {
+                    !l.is_empty()
+                        && l.len() <= 63
+                        && !l.starts_with('-')
+                        && !l.ends_with('-')
+                        && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                });
+            if !ok {
+                e.errors.push(format!(
+                    "ACME_DOMAINS: {d:?} is not a valid domain name (wildcards need a DNS challenge and are not supported)"
+                ));
+            }
+        }
+        if !acme_domains.is_empty() && tls_cert.is_some() {
+            e.errors
+                .push("set either ACME_DOMAINS or TLS_CERT_FILE / TLS_KEY_FILE, not both".into());
+        }
+        let acme_directory = match e.str("ACME_DIRECTORY", "letsencrypt").as_str() {
+            "letsencrypt" | "production" => LETS_ENCRYPT.to_string(),
+            "letsencrypt-staging" | "staging" => LETS_ENCRYPT_STAGING.to_string(),
+            url if url.starts_with("https://") => url.to_string(),
+            other => {
+                e.errors.push(format!(
+                    "ACME_DIRECTORY: expected letsencrypt, letsencrypt-staging or an https:// URL, got {other:?}"
+                ));
+                LETS_ENCRYPT.to_string()
+            }
+        };
+        let acme_contact = list(&e, &["ACME_CONTACT"])
+            .into_iter()
+            .map(|c| {
+                if c.contains(':') {
+                    c
+                } else {
+                    format!("mailto:{c}")
+                }
+            })
+            .collect();
+
+        let otel_endpoint = if e.bool("OTEL_SDK_DISABLED", false) {
+            None
+        } else {
+            e.first(&[
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+            ])
+        };
+        if let Some(u) = &otel_endpoint {
+            if !(u.starts_with("http://") || u.starts_with("https://")) {
+                e.errors.push(format!(
+                    "OTEL_EXPORTER_OTLP_ENDPOINT: {u:?} must start with http:// or https://"
+                ));
+            }
+        }
+        let otel_sample_ratio = e.parse("OTEL_TRACES_SAMPLER_ARG", 1.0f64);
+        if !(0.0..=1.0).contains(&otel_sample_ratio) {
+            e.errors
+                .push("OTEL_TRACES_SAMPLER_ARG must be between 0 and 1".into());
+        }
+
         let csp = match (e.get)("CONTENT_SECURITY_POLICY") {
             None => Some(DEFAULT_CSP.to_string()),
             Some(v) if v.trim().is_empty() || v.trim() == "off" => None,
@@ -259,6 +358,9 @@ impl Config {
             health_interval: (health > 0).then(|| Duration::from_secs(health)),
             health_path,
             health_timeout: e.secs("HEALTH_CHECK_TIMEOUT_SECS", 2),
+            model_routes,
+            model_routes_file,
+            model_routes_strict: e.bool("MODEL_ROUTES_STRICT", false),
             api_keys,
             admin_keys,
             api_keys_file: e.path("API_KEYS_FILE"),
@@ -279,6 +381,16 @@ impl Config {
             tls_key,
             csp,
             hsts_max_age: e.parse("HSTS_MAX_AGE", 63_072_000u64),
+            acme_domains,
+            acme_contact,
+            acme_cache: e
+                .path("ACME_CACHE_DIR")
+                .unwrap_or_else(|| PathBuf::from("acme-cache")),
+            acme_directory,
+            acme_ca_file: e.path("ACME_CA_FILE"),
+            otel_endpoint,
+            otel_service_name: e.str("OTEL_SERVICE_NAME", "ferrum"),
+            otel_sample_ratio,
             log_format,
             access_log: e.bool("ACCESS_LOG", true),
             drain: e.secs("DRAIN_SECS", 0),
@@ -300,8 +412,13 @@ impl Config {
         }
     }
 
+    /// HTTPS is on, with a certificate file or with automatic certificates.
     pub fn tls(&self) -> bool {
-        self.tls_cert.is_some()
+        self.tls_cert.is_some() || self.acme()
+    }
+
+    pub fn acme(&self) -> bool {
+        !self.acme_domains.is_empty()
     }
 
     /// Human-readable summary for `--check-config`. Secrets are never printed.
@@ -321,6 +438,33 @@ impl Config {
             }
             None => {
                 let _ = writeln!(s, "backends          {}", self.upstreams.join(", "));
+            }
+        }
+        match (&self.model_routes_file, self.model_routes.len()) {
+            (Some(p), _) => {
+                let _ = writeln!(s, "model routes      from {} (reloaded live)", p.display());
+            }
+            (None, 0) => {
+                let _ = writeln!(
+                    s,
+                    "model routes      none, every model uses the backends above"
+                );
+            }
+            (None, n) => {
+                let _ = writeln!(
+                    s,
+                    "model routes      {n}: {}{}",
+                    self.model_routes
+                        .iter()
+                        .map(|r| r.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if self.model_routes_strict {
+                        ", unknown models refused"
+                    } else {
+                        ""
+                    }
+                );
             }
         }
         let _ = writeln!(
@@ -392,6 +536,27 @@ impl Config {
             }
         );
         let _ = writeln!(s, "trust proxy       {}", on(self.trust_proxy));
+        if self.acme() {
+            let _ = writeln!(
+                s,
+                "certificates      automatic for {} from {}, cached in {}",
+                self.acme_domains.join(", "),
+                self.acme_directory,
+                self.acme_cache.display()
+            );
+        }
+        let _ = writeln!(
+            s,
+            "tracing           {}",
+            match &self.otel_endpoint {
+                Some(u) => format!(
+                    "OpenTelemetry to {u} as {:?}, {}% of traces sampled",
+                    self.otel_service_name,
+                    self.otel_sample_ratio * 100.0
+                ),
+                None => "off".into(),
+            }
+        );
         let _ = writeln!(
             s,
             "logs              {:?}, access log {}",
@@ -460,6 +625,43 @@ mod tests {
             .unwrap()
             .csp
             .is_none());
+    }
+
+    #[test]
+    fn routes_acme_and_otel() {
+        let c = cfg(&[
+            (
+                "MODEL_ROUTES",
+                "llama3* http://gpu1:8000,http://gpu2:8000; embed http://cpu:8000",
+            ),
+            ("ACME_DOMAINS", "ai.example.com, api.example.com"),
+            ("ACME_CONTACT", "ops@example.com"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+            ("OTEL_TRACES_SAMPLER_ARG", "0.25"),
+        ])
+        .unwrap();
+        assert_eq!(c.model_routes.len(), 2);
+        assert!(c.tls() && c.acme());
+        assert_eq!(c.acme_contact, ["mailto:ops@example.com"]);
+        assert_eq!(c.acme_directory, LETS_ENCRYPT);
+        assert_eq!(c.otel_sample_ratio, 0.25);
+        let errs = cfg(&[
+            ("ACME_DOMAINS", "*.example.com"),
+            ("TLS_CERT_FILE", "/c"),
+            ("TLS_KEY_FILE", "/k"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "collector:4318"),
+            ("OTEL_TRACES_SAMPLER_ARG", "2"),
+            ("MODEL_ROUTES", "x"),
+        ])
+        .unwrap_err();
+        assert_eq!(errs.len(), 5, "{errs:?}");
+        assert!(cfg(&[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4318"),
+            ("OTEL_SDK_DISABLED", "true")
+        ])
+        .unwrap()
+        .otel_endpoint
+        .is_none());
     }
 
     #[test]

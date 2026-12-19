@@ -27,7 +27,7 @@ use tower_http::{
     services::{ServeDir, ServeFile},
     timeout::TimeoutLayer,
 };
-use tracing::info;
+use tracing::{field::Empty, info, info_span, Instrument, Span};
 
 use crate::{
     backends::Pool,
@@ -36,7 +36,7 @@ use crate::{
     keys::{KeyEntry, KeyStore, Registry, Role},
     limits::{Decision, Limits},
     metrics::{self, json_escape, label, Metrics},
-    proxy,
+    proxy, telemetry,
 };
 
 pub struct Shared {
@@ -74,6 +74,8 @@ pub struct LogKey(pub Arc<str>);
 pub struct LogBackend(pub String);
 #[derive(Clone, Copy)]
 pub struct LogCache(pub &'static str);
+#[derive(Clone)]
+pub struct LogModel(pub Arc<str>);
 
 impl Shared {
     #[allow(clippy::too_many_arguments)]
@@ -85,6 +87,7 @@ impl Shared {
         registry: Registry,
         limits: Arc<Limits>,
         metrics: Arc<Metrics>,
+        instance: String,
     ) -> Self {
         let mut headers = vec![
             ("x-content-type-options", "nosniff".to_string()),
@@ -123,7 +126,7 @@ impl Shared {
             metrics,
             cache,
             draining: AtomicBool::new(false),
-            instance: instance_id(),
+            instance,
             headers,
             cfg,
         }
@@ -131,7 +134,7 @@ impl Shared {
 }
 
 /// Short id that differs between instances, so request ids are unique across a cluster.
-fn instance_id() -> String {
+pub fn instance_id() -> String {
     let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
     let seed = format!(
         "{host}{}{:?}",
@@ -204,8 +207,47 @@ async fn track(State(s): State<AppState>, mut req: Request, next: Next) -> Respo
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
-    let mut res = next.run(req).await;
+    let span = if s.cfg.otel_endpoint.is_some() && path != "/healthz" && path != "/readyz" {
+        let route = if path.starts_with("/v1/") {
+            "/v1/*"
+        } else if path.starts_with("/_ferrum") || path == "/metrics" {
+            path.as_str()
+        } else {
+            "static"
+        };
+        let span = info_span!(
+            target: telemetry::TARGET,
+            "request",
+            otel.name = %format!("{method} {route}"),
+            otel.kind = "server",
+            otel.status_code = Empty,
+            http.request.method = %method,
+            http.route = route,
+            url.path = %path,
+            http.response.status_code = Empty,
+            client.address = %ip,
+            ferrum.request_id = %id,
+            ferrum.key = Empty,
+        );
+        // Like request ids, a trace context is only accepted from a trusted proxy.
+        if s.cfg.trust_proxy {
+            telemetry::continue_trace(&span, req.headers());
+        }
+        span
+    } else {
+        Span::none()
+    };
+    let trace_id = telemetry::trace_id(&span);
 
+    let mut res = next.run(req).instrument(span.clone()).await;
+
+    span.record("http.response.status_code", res.status().as_u16());
+    if res.status().is_server_error() {
+        span.record("otel.status_code", "ERROR");
+    }
+    if let Some(k) = res.extensions().get::<LogKey>() {
+        span.record("ferrum.key", &*k.0);
+    }
     m.in_flight.fetch_sub(1, Relaxed);
     let elapsed = start.elapsed();
     m.request_duration.observe(elapsed);
@@ -227,6 +269,8 @@ async fn track(State(s): State<AppState>, mut req: Request, next: Next) -> Respo
             key = ext.get::<LogKey>().map(|k| &*k.0).unwrap_or("-"),
             backend = ext.get::<LogBackend>().map(|b| b.0.as_str()).unwrap_or("-"),
             cache = ext.get::<LogCache>().map(|c| c.0).unwrap_or("-"),
+            model = ext.get::<LogModel>().map(|m| &*m.0).unwrap_or("-"),
+            trace_id = trace_id.as_deref().unwrap_or("-"),
             "request"
         );
     }
@@ -410,7 +454,7 @@ async fn stats(State(s): State<AppState>) -> Response {
         .iter()
         .map(|b| {
             format!(
-                r#"{{"url":"{}","up":{},"active":{},"requests":{},"errors":{},"ttfb_p50":{},"ttfb_p95":{}}}"#,
+                r#"{{"url":"{}","up":{},"active":{},"requests":{},"errors":{},"ttfb_p50":{},"ttfb_p95":{},"prompt_tokens":{},"completion_tokens":{}}}"#,
                 json_escape(&b.url),
                 s.pool.is_up(b),
                 b.active.load(Relaxed).max(0),
@@ -418,6 +462,8 @@ async fn stats(State(s): State<AppState>) -> Response {
                 b.errors.get(),
                 fmt_q(b.ttfb.quantile(0.5)),
                 fmt_q(b.ttfb.quantile(0.95)),
+                b.tokens.prompt.get(),
+                b.tokens.completion.get(),
             )
         })
         .collect();
@@ -427,15 +473,41 @@ async fn stats(State(s): State<AppState>) -> Response {
         .iter()
         .map(|(n, st)| {
             format!(
-                r#"{{"name":"{}","requests":{},"rate_limited":{}}}"#,
+                r#"{{"name":"{}","requests":{},"rate_limited":{},"prompt_tokens":{},"completion_tokens":{}}}"#,
                 json_escape(n),
                 st.requests.load(Relaxed),
-                st.rate_limited.load(Relaxed)
+                st.rate_limited.load(Relaxed),
+                st.prompt_tokens.load(Relaxed),
+                st.completion_tokens.load(Relaxed)
             )
         })
         .collect();
+    let groups = s.pool.groups();
+    let routes: Vec<String> = groups
+        .iter()
+        .map(|g| {
+            format!(
+                r#"{{"name":"{}","requests":{},"prompt_tokens":{},"completion_tokens":{},"backends":[{}]}}"#,
+                json_escape(&g.name),
+                g.stats.requests.get(),
+                g.stats.tokens.prompt.get(),
+                g.stats.tokens.completion.get(),
+                g.backends
+                    .iter()
+                    .map(|b| format!("\"{}\"", json_escape(&b.url)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .collect();
+    let (prompt, completion) = groups.iter().fold((0, 0), |(p, c), g| {
+        (
+            p + g.stats.tokens.prompt.get(),
+            c + g.stats.tokens.completion.get(),
+        )
+    });
     let body = format!(
-        r#"{{"version":"{}","instance":"{}","uptime_secs":{},"draining":{},"requests":{},"in_flight":{},"active_streams":{},"proxied":{},"upstream_errors":{},"failovers":{},"rate_limited":{},"unauthorized":{},"cache_hits":{},"cache_misses":{},"shared_limits":{},"backends":[{}],"keys":[{}]}}"#,
+        r#"{{"version":"{}","instance":"{}","uptime_secs":{},"draining":{},"requests":{},"in_flight":{},"active_streams":{},"proxied":{},"upstream_errors":{},"failovers":{},"rate_limited":{},"unauthorized":{},"cache_hits":{},"cache_misses":{},"shared_limits":{},"tracing":{},"prompt_tokens":{},"completion_tokens":{},"backends":[{}],"routes":[{}],"keys":[{}]}}"#,
         env!("CARGO_PKG_VERSION"),
         s.instance,
         m.now_ms() / 1000,
@@ -451,7 +523,11 @@ async fn stats(State(s): State<AppState>) -> Response {
         m.cache_hits.get(),
         m.cache_misses.get(),
         s.limits.shared(),
+        s.cfg.otel_endpoint.is_some(),
+        prompt,
+        completion,
         backends.join(","),
+        routes.join(","),
         keys.join(",")
     );
     (
@@ -665,7 +741,88 @@ async fn prometheus(State(s): State<AppState>) -> Response {
             &format!("backend=\"{}\"", label(&b.url)),
         );
     }
+    for (kind, help) in [
+        ("prompt", "Prompt (input) tokens reported by the backend"),
+        (
+            "completion",
+            "Completion (output) tokens reported by the backend",
+        ),
+    ] {
+        let name = format!("ferrum_backend_{kind}_tokens_total");
+        metrics::header(&mut o, &name, help, "counter");
+        for b in backends.iter() {
+            let v = if kind == "prompt" {
+                b.tokens.prompt.get()
+            } else {
+                b.tokens.completion.get()
+            };
+            let _ = writeln!(o, "{name}{{backend=\"{}\"}} {v}", label(&b.url));
+        }
+    }
+    let groups = s.pool.groups();
+    metrics::header(
+        &mut o,
+        "ferrum_route_requests_total",
+        "Requests per model route (default = UPSTREAM_URLS)",
+        "counter",
+    );
+    for g in &groups {
+        let _ = writeln!(
+            o,
+            "ferrum_route_requests_total{{route=\"{}\"}} {}",
+            label(&g.name),
+            g.stats.requests.get()
+        );
+    }
+    for kind in ["prompt", "completion"] {
+        let name = format!("ferrum_route_{kind}_tokens_total");
+        metrics::header(
+            &mut o,
+            &name,
+            &format!(
+                "{} tokens per model route",
+                if kind == "prompt" {
+                    "Prompt"
+                } else {
+                    "Completion"
+                }
+            ),
+            "counter",
+        );
+        for g in &groups {
+            let v = if kind == "prompt" {
+                g.stats.tokens.prompt.get()
+            } else {
+                g.stats.tokens.completion.get()
+            };
+            let _ = writeln!(o, "{name}{{route=\"{}\"}} {v}", label(&g.name));
+        }
+    }
     let keys = s.registry.snapshot();
+    for kind in ["prompt", "completion"] {
+        let name = format!("ferrum_key_{kind}_tokens_total");
+        metrics::header(
+            &mut o,
+            &name,
+            &format!(
+                "{} tokens per API key name",
+                if kind == "prompt" {
+                    "Prompt"
+                } else {
+                    "Completion"
+                }
+            ),
+            "counter",
+        );
+        for (n, st) in &keys {
+            let v = if kind == "prompt" {
+                st.prompt_tokens.load(Relaxed)
+            } else {
+                st.completion_tokens.load(Relaxed)
+            };
+            let _ = writeln!(o, "{name}{{key=\"{}\"}} {v}", label(n));
+        }
+    }
     metrics::header(
         &mut o,
         "ferrum_key_requests_total",
