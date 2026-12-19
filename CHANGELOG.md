@@ -5,18 +5,64 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
+This release makes Ferrum ready to run as a cluster in production. Read **Breaking changes** before upgrading.
+
+### Breaking changes
+- **Closed by default.** With no API key configured, `/v1/*`, `/metrics` and `/_ferrum/stats` now answer `401`.
+  Set `ALLOW_ANONYMOUS=true` to keep the previous behaviour (local tests only).
+- **Keys must be at least 16 characters.** Shorter keys are refused at start-up. Generate keys with `openssl rand -hex 32`.
+- **One secret per key.** The same key configured twice (for example in `API_KEYS` and `ADMIN_KEYS`) is an error.
+- **Request logs changed.** The generic HTTP trace lines are replaced by one access log line per request
+  (target `ferrum::access`). Probes on `/healthz` and `/readyz` are no longer logged.
+- **Invalid values stop start-up** instead of silently falling back to defaults, and every error is listed at once.
+
 ### Added
-- Interactive documentation site published on GitHub Pages (configuration generator, failover simulator, endpoint explorer).
-- Contribution guide, security policy, issue and pull request templates.
-- Technical documentation: HTTP API reference, observability guide, troubleshooting guide and development guide.
-- Documentation viewer with search on the website, rendered from `docs/`.
-- `rust-version = "1.88"` declared in `Cargo.toml`.
+- **HTTPS and HTTP/2** with `TLS_CERT_FILE` and `TLS_KEY_FILE` (rustls, no OpenSSL, post-quantum key exchange offered
+  first). The certificate is reloaded when the files change.
+- **Shared limits across instances** with `REDIS_URL`: per-IP rate limits and per-key quotas hold for the whole cluster.
+  `REDIS_FAIL_OPEN` chooses between falling back to local limits and answering `503` when Redis is down.
+- **Named keys file** (`API_KEYS_FILE`) with `sha256:` hashed keys, roles and per-key quotas (`rpm=`), reloaded live on
+  change and on `SIGHUP`. An invalid file is refused and the previous keys stay active.
+- **Admin keys** (`ADMIN_KEYS`, `role=admin`) for `/metrics` and `/_ferrum/stats`, separated from API access.
+- **Per-key quotas** (`KEY_RATE_LIMIT_RPM`, `rpm=`) with `x-ratelimit-scope` on `429` answers.
+- `x-api-key` header accepted as an alternative to `Authorization: Bearer`.
+- **Active health checks** (`HEALTH_CHECK_INTERVAL_SECS`, `HEALTH_CHECK_PATH`, `HEALTH_CHECK_TIMEOUT_SECS`):
+  backends are taken out and brought back without waiting for user traffic.
+- **Least-connections load balancing** (`LB_STRATEGY=least_conn`), suited to requests of very different lengths.
+- **Backend list file** (`UPSTREAM_URLS_FILE`), reloaded live.
+- **Graceful drain**: on `SIGTERM`, `/readyz` answers `503` for `DRAIN_SECS` before connections close, then requests and
+  streams get `SHUTDOWN_TIMEOUT_SECS` to finish.
+- **Optional response cache** (`CACHE_TTL_SECS`) for identical non-streamed requests, scoped per key.
+- **CORS** for browser apps (`CORS_ALLOWED_ORIGINS`).
+- **Configurable security headers**: `CONTENT_SECURITY_POLICY`, `HSTS_MAX_AGE`.
+- **Separate timeouts** for connection, headers and silence between chunks (`UPSTREAM_CONNECT_TIMEOUT_SECS`,
+  `UPSTREAM_READ_TIMEOUT_SECS`).
+- **JSON logs** (`LOG_FORMAT=json`) and an access log with request id, client IP, status, duration, key name, backend and
+  cache status. Keys are never logged.
+- Request ids are unique across a cluster, forwarded to backends, and kept from a trusted proxy.
+- **Metrics**: latency histograms (overall, per-backend time to first byte and full response), per-backend active
+  requests, requests and errors, per-key requests and quota rejections, active streams, cache, Redis, health check,
+  reload and drain metrics, `ferrum_build_info`.
+- Dashboard: active streams, cache hits, per-backend load and p95 time to first byte, per-key traffic.
+- Command line: `--check-config` (validates everything and warns about risky settings) and `hash-key`.
+- `DASHBOARD=false` to remove the dashboard.
+- Deployment files: Kubernetes manifests (Deployment, Service, PodDisruptionBudget, HorizontalPodAutoscaler), Helm
+  chart with optional ServiceMonitor, Prometheus alert rules, Compose profile with Redis.
+- Release workflow: static Linux binaries for x86_64 and aarch64 with `SHA256SUMS`, multi-arch image on GHCR with
+  provenance and SBOM attestations.
+- CI: MSRV check, `cargo deny`, lint of the deployment files, Docker image health test, weekly runs. Dependabot.
+- Documentation: clustering guide, rewritten configuration, API, architecture, deployment, security, observability,
+  troubleshooting and development guides. Interactive documentation site on GitHub Pages.
 
 ### Changed
-- Documentation, logs, dashboard and test output are now in English.
-
-### Fixed
-- The configuration guide now states that the 300 s `/v1/*` timeout applies until response headers, not to the whole stream.
+- The code is split into modules (`config`, `app`, `proxy`, `backends`, `keys`, `limits`, `cache`, `metrics`).
+- Keys are held in memory as SHA-256 digests only.
+- TLS uses the aws-lc-rs provider only; `ring` and OpenSSL are no longer in the dependency tree.
+- Docker image based on Debian 13 distroless, logs in JSON by default.
+- The systemd unit checks the configuration before starting and supports `systemctl reload`.
+- Minimum Rust version is 1.88.
 
 ## [0.2.0] - 2026-12-12
 
@@ -33,6 +79,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Static file server with SPA fallback and compression.
 - Streaming AI reverse proxy, Bearer authentication, per-IP rate limiting, security headers.
 
-[Unreleased]: https://github.com/ghostland-dev/ferrum/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/ghostland-dev/ferrum/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/ghostland-dev/ferrum/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ghostland-dev/ferrum/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ghostland-dev/ferrum/releases/tag/v0.1.0
