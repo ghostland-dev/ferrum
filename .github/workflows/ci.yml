@@ -74,9 +74,9 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Container starts and reports healthy
         run: |
-          docker run -d --name f -e API_KEYS=ci-key-0123456789abcdef ferrum:ci
+          docker run -d --name ferrum-ci -e API_KEYS=ci-key-0123456789abcdef ferrum:ci
           for i in $(seq 30); do
-            [ "$(docker inspect -f '{{.State.Health.Status}}' f)" = healthy ] && exit 0
+            [ "$(docker inspect -f '{{.State.Health.Status}}' ferrum-ci)" = healthy ] && exit 0
             sleep 2
           done
-          docker logs f; exit 1
+          docker logs ferrum-ci; exit 1
