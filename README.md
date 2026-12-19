@@ -17,10 +17,12 @@
 <p align="center">
   <a href="https://ghostland-dev.github.io/ferrum/"><b>Interactive documentation</b></a> ·
   <a href="docs/CONFIGURATION.md">Configuration</a> ·
+  <a href="docs/API.md">HTTP API</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
-  <a href="docs/SECURITY.md">Security</a> ·
   <a href="docs/DEPLOYMENT.md">Deployment</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
+  <a href="docs/OBSERVABILITY.md">Observability</a> ·
+  <a href="docs/SECURITY.md">Security</a> ·
+  <a href="docs/TROUBLESHOOTING.md">Troubleshooting</a>
 </p>
 
 ---
@@ -119,7 +121,7 @@ PUBLIC_DIR=./dist ./ferrum
 ## Quick start
 
 ```bash
-# 1. Build (recent stable Rust toolchain)
+# 1. Build (Rust 1.88 or newer)
 cargo build --release
 
 # 2. Run, with a local Ollama backend
@@ -212,6 +214,21 @@ Ferrum is **beta (v0.2)**. Everything listed under *Available* is implemented an
 
 Want to help with one of these? See [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Documentation
+
+| Guide | What's inside |
+|---|---|
+| [Configuration](docs/CONFIGURATION.md) | Every environment variable, default, CLI flag and fixed limit |
+| [HTTP API](docs/API.md) | Routes, auth, forwarded headers, status codes, streaming, timeouts |
+| [Architecture](docs/ARCHITECTURE.md) | Middleware stack, request lifecycle, design choices and limits |
+| [Deployment](docs/DEPLOYMENT.md) | Docker, Compose, systemd, Caddy, nginx, Kubernetes |
+| [Observability](docs/OBSERVABILITY.md) | Prometheus metrics, PromQL, alerts, dashboard, logs |
+| [Security model](docs/SECURITY.md) | Threats covered and not covered, production checklist |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) | Buffered tokens, 401/429/502/408, Docker networking, start-up errors |
+| [Development](docs/DEVELOPMENT.md) | Requirements (Rust 1.88+), tests, CI, code tour, releases |
+
+All of it is also on the [documentation website](https://ghostland-dev.github.io/ferrum/docs.html), with search.
+
 ## Tests
 
 ```bash
@@ -230,7 +247,7 @@ ferrum/
 ├── public/                # your static site
 ├── scripts/               # smoke.sh + fake test backend
 ├── deploy/                # systemd unit, Caddyfile
-├── docs/                  # architecture, configuration, security, deployment
+├── docs/                  # guides and reference (also rendered on the website)
 ├── site/                  # interactive documentation (GitHub Pages)
 ├── Dockerfile · docker-compose.yml · .env.example
 └── .github/               # CI, Pages, issue templates

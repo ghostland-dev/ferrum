@@ -39,5 +39,8 @@ Common types: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, 
 * Keep the hot path lock-free (atomics, no mutex).
 * No `unsafe`.
 * Any new environment variable must be documented in `docs/CONFIGURATION.md`, `.env.example` and the site's configuration generator.
+* Behaviour visible over HTTP (routes, headers, status codes) must be reflected in `docs/API.md`.
+
+See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the code tour and release process.
 
 By contributing, you agree that your contributions are licensed under the MIT license.

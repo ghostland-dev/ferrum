@@ -27,8 +27,9 @@ writes these for you.
 
 ## Fixed values (change them in `src/main.rs`)
 
-* `/v1/*` timeout: 300 s (long streamed generations).
-* Backend connect timeout: 5 s.
+* `/v1/*` timeout: 300 s until the backend sends its response headers (`408` after that). A stream that has started is never cut by Ferrum.
+* Backend connect timeout: 5 s (then failover to the next backend).
+* Readiness check: 2 s per backend.
 * CSP: `default-src 'self'` (adjust it if your site loads external resources).
 
 ## Examples
