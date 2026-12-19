@@ -13,6 +13,7 @@
 
   const hist = [];
   let last = null;
+  let usage = null;
 
   const fmtUptime = (s) => {
     const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
@@ -94,7 +95,11 @@
         name.textContent = k.name;
         const st = document.createElement("span");
         st.className = "st";
-        st.textContent = `${n(k.requests)} requests, ${n(k.rate_limited)} over quota${tok(k)}`;
+        const u = usage && usage.keys.find((x) => x.name === k.name);
+        const b = u && u.budget;
+        const scope = usage && usage.scope === "cluster" ? " across the cluster" : "";
+        st.textContent = `${n(k.requests)} requests, ${n(k.rate_limited)} over quota${tok(k)}` +
+          (b ? `, budget ${n(b.used)} of ${n(b.tokens)} tokens per ${b.period}${scope}${b.remaining === 0 ? " (used up)" : ""}` : "");
         row.append(name, st);
         kb.appendChild(row);
       }
@@ -109,7 +114,12 @@
         headers: key ? { Authorization: "Bearer " + key } : {},
       });
       if (r.status === 401) { $("status").textContent = "API key required or invalid"; return; }
-      render(await r.json());
+      const stats = await r.json();
+      try {
+        const u = await fetch("/_ferrum/usage", { cache: "no-store", headers: key ? { Authorization: "Bearer " + key } : {} });
+        usage = u.ok ? await u.json() : null;
+      } catch (_) { usage = null; }
+      render(stats);
       $("status").textContent = "Online, refreshing every 2 s";
     } catch (_) {
       $("status").textContent = "Offline";
