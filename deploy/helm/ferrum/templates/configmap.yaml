@@ -8,3 +8,7 @@ data:
     {{- range .Values.backends }}
     {{ . }}
     {{- end }}
+  routes.txt: |
+    {{- range .Values.modelRoutes }}
+    {{ .pattern }} {{ join "," .backends }}
+    {{- end }}

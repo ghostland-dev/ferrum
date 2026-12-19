@@ -36,6 +36,7 @@ spec:
           ports: [{ name: http, containerPort: 8080 }]
           env:
             - { name: UPSTREAM_URLS_FILE, value: /etc/ferrum/backends/backends.txt }
+            - { name: MODEL_ROUTES_FILE, value: /etc/ferrum/backends/routes.txt }
             - { name: API_KEYS_FILE, value: /etc/ferrum/keys/keys }
             - { name: DRAIN_SECS, value: {{ .Values.drain.drainSeconds | quote }} }
             - { name: SHUTDOWN_TIMEOUT_SECS, value: {{ .Values.drain.shutdownTimeoutSeconds | quote }} }

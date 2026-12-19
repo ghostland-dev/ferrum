@@ -10,14 +10,17 @@ EnvironmentFile=/etc/ferrum/ferrum.env
 Environment=PUBLIC_DIR=/var/www/ferrum
 ExecStartPre=/usr/local/bin/ferrum --check-config
 ExecStart=/usr/local/bin/ferrum
-# Reload keys, backend list and TLS certificate without a restart.
+# Reload keys, backend list, model routes and TLS certificate without a restart.
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=45
 LimitNOFILE=65536
-# Uncomment to listen on 443 directly with TLS_CERT_FILE / TLS_KEY_FILE.
+# Uncomment to listen on 443 directly with TLS_CERT_FILE / TLS_KEY_FILE or ACME_DOMAINS.
 #AmbientCapabilities=CAP_NET_BIND_SERVICE
+# Uncomment for automatic certificates, with ACME_CACHE_DIR=/var/lib/ferrum/acme in ferrum.env.
+#StateDirectory=ferrum
+#StateDirectoryMode=0700
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

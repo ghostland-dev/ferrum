@@ -9,6 +9,14 @@ image:
 backends:
   - http://vllm:8000
 
+# Routing by model name, reloaded live like the backends. Empty: every model uses `backends`.
+# A pattern is an exact model name or a prefix ending with `*`.
+modelRoutes: []
+#  - pattern: "llama3.1:70b"
+#    backends: [http://vllm-70b-0:8000, http://vllm-70b-1:8000]
+#  - pattern: "text-embedding-*"
+#    backends: [http://tei:8080]
+
 # Extra environment variables, see docs/CONFIGURATION.md
 env:
   LB_STRATEGY: least_conn
@@ -17,6 +25,9 @@ env:
   TRUST_PROXY: "true"
   LOG_FORMAT: json
   RATE_LIMIT_RPS: "20"
+  # MODEL_ROUTES_STRICT: "true"
+  # OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector.observability:4318
+  # OTEL_TRACES_SAMPLER_ARG: "0.1"
 
 keys:
   # Name of an existing Secret with the entries `keys` (API_KEYS_FILE content),
