@@ -26,8 +26,17 @@ env:
   LOG_FORMAT: json
   RATE_LIMIT_RPS: "20"
   # MODEL_ROUTES_STRICT: "true"
-  # OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector.observability:4318
+  # KEY_TOKEN_BUDGET: 2m/month
+  # OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector.observability:4317
+  # OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+  # OTEL_METRICS_EXPORTER: otlp
   # OTEL_TRACES_SAMPLER_ARG: "0.1"
+  # One certificate for every replica (needs keys.existingSecret with redis-url, and the
+  # Cloudflare token from a Secret through extraEnv or envFrom):
+  # ACME_DOMAINS: "*.ai.example.com,ai.example.com"
+  # ACME_CHALLENGE: dns-01
+  # ACME_DNS_PROVIDER: cloudflare
+  # ACME_STORE: redis
 
 keys:
   # Name of an existing Secret with the entries `keys` (API_KEYS_FILE content),
