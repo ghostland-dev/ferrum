@@ -3,7 +3,7 @@ name: Docs
 on:
   push:
     branches: [main]
-    paths: ["site/**", "assets/logo*.svg", ".github/workflows/pages.yml"]
+    paths: ["site/**", "docs/**", "CHANGELOG.md", "CONTRIBUTING.md", ".github/workflows/pages.yml"]
   workflow_dispatch:
 
 permissions:
@@ -24,6 +24,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
+      - name: Copy the Markdown docs into the site
+        run: |
+          mkdir -p site/docs
+          cp docs/*.md CHANGELOG.md CONTRIBUTING.md site/docs/
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

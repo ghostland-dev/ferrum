@@ -25,6 +25,7 @@
       <a href="#api">API</a>
       <a href="#compare">Compare</a>
       <a href="#status">Status</a>
+      <a href="docs.html">Docs</a>
     </nav>
     <div class="nav-actions">
       <button id="theme" class="icon-btn" type="button" aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
@@ -43,7 +44,7 @@
       <p class="lead">Ferrum is a Rust web server with a built-in AI inference gateway. Streaming proxy, automatic failover, API keys, rate limiting, security headers and Prometheus metrics, in a single ~7&nbsp;MB executable with no runtime.</p>
       <div class="cta">
         <a class="btn" href="#quick-start">Get started</a>
-        <a class="btn ghost" href="#failover">Try the failover simulator</a>
+        <a class="btn ghost" href="docs.html">Read the docs</a>
       </div>
       <div class="copyline">
         <code id="install-cmd">git clone https://github.com/ghostland-dev/ferrum && cd ferrum && cargo build --release</code>
@@ -247,10 +248,14 @@ docker compose exec ollama ollama pull llama3</code></pre>
     <p class="eyebrow">Read more</p>
     <h2>Documentation</h2>
     <div class="cards docs">
-      <a class="card link-card" href="https://github.com/ghostland-dev/ferrum/blob/main/docs/CONFIGURATION.md"><h3>Configuration →</h3><p>Every variable, default and command-line flag.</p></a>
-      <a class="card link-card" href="https://github.com/ghostland-dev/ferrum/blob/main/docs/ARCHITECTURE.md"><h3>Architecture →</h3><p>Middleware stack, request lifecycle and design choices.</p></a>
-      <a class="card link-card" href="https://github.com/ghostland-dev/ferrum/blob/main/docs/DEPLOYMENT.md"><h3>Deployment →</h3><p>Docker, Compose, systemd, Caddy, nginx, Kubernetes, Prometheus.</p></a>
-      <a class="card link-card" href="https://github.com/ghostland-dev/ferrum/blob/main/docs/SECURITY.md"><h3>Security →</h3><p>Threat model, what Ferrum doesn't do, production checklist.</p></a>
+      <a class="card link-card" href="docs.html?p=CONFIGURATION"><h3>Configuration →</h3><p>Every variable, default, command-line flag and fixed limit.</p></a>
+      <a class="card link-card" href="docs.html?p=API"><h3>HTTP API →</h3><p>Routes, forwarded headers, status codes, streaming and timeouts.</p></a>
+      <a class="card link-card" href="docs.html?p=ARCHITECTURE"><h3>Architecture →</h3><p>Middleware stack, request lifecycle and design choices.</p></a>
+      <a class="card link-card" href="docs.html?p=DEPLOYMENT"><h3>Deployment →</h3><p>Docker, Compose, systemd, Caddy, nginx, Kubernetes.</p></a>
+      <a class="card link-card" href="docs.html?p=OBSERVABILITY"><h3>Observability →</h3><p>Metrics, PromQL queries, alerts, dashboard and logs.</p></a>
+      <a class="card link-card" href="docs.html?p=SECURITY"><h3>Security model →</h3><p>Threat model, what Ferrum doesn't do, production checklist.</p></a>
+      <a class="card link-card" href="docs.html?p=TROUBLESHOOTING"><h3>Troubleshooting →</h3><p>Buffered tokens, 401, 429, 502, Docker networking and more.</p></a>
+      <a class="card link-card" href="docs.html?p=DEVELOPMENT"><h3>Development →</h3><p>Build, tests, CI, code tour and release process.</p></a>
     </div>
   </div>
 </section>

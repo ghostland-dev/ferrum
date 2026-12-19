@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Documentation · Ferrum</title>
+<meta name="description" content="Ferrum technical documentation: configuration, HTTP API, architecture, deployment, observability, security, troubleshooting and development.">
+<meta name="theme-color" content="#e2571c">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script>try{var t=localStorage.getItem("ferrum-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+</head>
+<body class="docs-page">
+
+<header class="nav">
+  <div class="wrap nav-inner">
+    <a class="brand" href="./" aria-label="Ferrum home"><img src="logo.svg" alt="" width="30" height="30"><span>Ferrum</span><em>docs</em></a>
+    <nav aria-label="Sections">
+      <a href="./#use-cases">Use cases</a>
+      <a href="./#failover">Simulator</a>
+      <a href="./#configure">Config generator</a>
+      <a href="docs.html" class="active">Documentation</a>
+    </nav>
+    <div class="nav-actions">
+      <button id="theme" class="icon-btn" type="button" aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
+      <a class="btn small" href="https://github.com/ghostland-dev/ferrum">GitHub</a>
+    </div>
+  </div>
+</header>
+
+<div class="wrap docs-layout">
+  <aside class="docs-side">
+    <input id="doc-search" type="search" placeholder="Search the docs…" aria-label="Search the documentation">
+    <ol id="doc-results" class="doc-results" hidden></ol>
+    <nav id="doc-nav" aria-label="Documents"></nav>
+  </aside>
+  <main class="docs-main">
+    <article id="doc" class="md" aria-live="polite"><p class="muted">Loading…</p></article>
+    <div class="doc-foot">
+      <a id="doc-edit" href="https://github.com/ghostland-dev/ferrum/tree/main/docs">Edit this page on GitHub</a>
+      <span id="doc-pager"></span>
+    </div>
+  </main>
+  <aside class="docs-toc"><p class="eyebrow">On this page</p><ol id="doc-toc"></ol></aside>
+</div>
+
+<footer class="foot">
+  <div class="wrap foot-inner">
+    <div class="brand"><img src="logo.svg" alt="" width="24" height="24"><span>Ferrum</span></div>
+    <p>Released under the MIT license. <a href="https://github.com/ghostland-dev/ferrum">Source on GitHub</a></p>
+  </div>
+</footer>
+
+<script src="docs.js"></script>
+</body>
+</html>
