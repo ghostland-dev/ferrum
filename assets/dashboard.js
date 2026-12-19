@@ -35,7 +35,7 @@
   }
 
   function render(d) {
-    for (const f of ["requests", "in_flight", "proxied", "failovers", "upstream_errors", "rate_limited", "unauthorized"]) {
+    for (const f of ["requests", "in_flight", "active_streams", "proxied", "failovers", "upstream_errors", "rate_limited", "unauthorized", "cache_hits"]) {
       $(f).textContent = Number(d[f]).toLocaleString();
     }
     $("uptime").textContent = fmtUptime(d.uptime_secs);
@@ -50,16 +50,38 @@
     last = { t: d.uptime_secs, r: d.requests };
     const box = $("backends");
     while (box.firstChild) box.removeChild(box.firstChild);
+    const ms = (v) => (v === null || v === undefined ? "n/a" : v === "+Inf" ? "over 300 s" : `${Math.round(v * 1000)} ms`);
     for (const b of d.backends) {
       const row = document.createElement("div");
       row.className = "be";
       const dot = document.createElement("span");
       dot.className = "dot" + (b.up ? "" : " down");
-      const label = document.createElement("span");
-      label.textContent = `${b.url}  ·  ${b.up ? "available" : "paused (failover)"}`;
-      row.append(dot, label);
+      const url = document.createElement("span");
+      url.className = "url";
+      url.textContent = b.url;
+      const st = document.createElement("span");
+      st.className = "st";
+      st.textContent = `${b.up ? "available" : "paused"}, ${b.active} active, ${Number(b.requests).toLocaleString()} requests, ${Number(b.errors).toLocaleString()} errors, first byte p95 ${ms(b.ttfb_p95)}`;
+      row.append(dot, url, st);
       box.appendChild(row);
     }
+    const kb = $("keys");
+    if (d.keys && d.keys.length) {
+      while (kb.firstChild) kb.removeChild(kb.firstChild);
+      for (const k of d.keys) {
+        const row = document.createElement("div");
+        row.className = "be";
+        const name = document.createElement("span");
+        name.className = "url";
+        name.textContent = k.name;
+        const st = document.createElement("span");
+        st.className = "st";
+        st.textContent = `${Number(k.requests).toLocaleString()} requests, ${Number(k.rate_limited).toLocaleString()} over quota`;
+        row.append(name, st);
+        kb.appendChild(row);
+      }
+    }
+    $("meta").textContent = `Version ${d.version}, instance ${d.instance}, rate limits ${d.shared_limits ? "shared through Redis" : "local to this instance"}${d.draining ? ", draining" : ""}.`;
   }
 
   async function tick() {
@@ -70,7 +92,7 @@
       });
       if (r.status === 401) { $("status").textContent = "API key required or invalid"; return; }
       render(await r.json());
-      $("status").textContent = "Online · refreshing every 2 s";
+      $("status").textContent = "Online, refreshing every 2 s";
     } catch (_) {
       $("status").textContent = "Offline";
     }

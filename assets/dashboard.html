@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Ferrum · Dashboard</title>
+<title>Ferrum dashboard</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="/_ferrum/logo.svg" type="image/svg+xml">
 <style>
@@ -27,6 +27,9 @@ h2{font-size:14px;color:var(--mute);text-transform:uppercase;letter-spacing:.06e
 .dot{width:10px;height:10px;border-radius:50%;background:var(--ok)}
 .dot.down{background:var(--bad)}
 #status{color:var(--mute);font-size:13px}
+.be .url{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.be .st{color:var(--mute);font-size:12px;white-space:nowrap}
+.empty,#meta{color:var(--mute);font-size:13px}
 </style>
 </head>
 <body>
@@ -34,23 +37,28 @@ h2{font-size:14px;color:var(--mute);text-transform:uppercase;letter-spacing:.06e
   <header>
     <img src="/_ferrum/logo.svg" alt="Ferrum">
     <h1>Ferrum <small id="status">Connecting…</small></h1>
-    <input id="key" type="password" placeholder="API key (if enabled)" autocomplete="off">
+    <input id="key" type="password" placeholder="Admin key" autocomplete="off">
   </header>
   <div class="grid">
-    <div class="card"><div class="k">Uptime</div><div class="v" id="uptime">–</div></div>
-    <div class="card"><div class="k">Requests</div><div class="v" id="requests">–</div></div>
-    <div class="card"><div class="k">Req/s</div><div class="v" id="rps">–</div></div>
-    <div class="card"><div class="k">In flight</div><div class="v" id="in_flight">–</div></div>
-    <div class="card"><div class="k">AI proxied</div><div class="v" id="proxied">–</div></div>
-    <div class="card"><div class="k">Failovers</div><div class="v" id="failovers">–</div></div>
-    <div class="card"><div class="k">Upstream errors</div><div class="v" id="upstream_errors">–</div></div>
-    <div class="card"><div class="k">Rate limited (429)</div><div class="v" id="rate_limited">–</div></div>
-    <div class="card"><div class="k">Unauthorized (401)</div><div class="v" id="unauthorized">–</div></div>
+    <div class="card"><div class="k">Uptime</div><div class="v" id="uptime">-</div></div>
+    <div class="card"><div class="k">Requests</div><div class="v" id="requests">-</div></div>
+    <div class="card"><div class="k">Req/s</div><div class="v" id="rps">-</div></div>
+    <div class="card"><div class="k">In flight</div><div class="v" id="in_flight">-</div></div>
+    <div class="card"><div class="k">Active streams</div><div class="v" id="active_streams">-</div></div>
+    <div class="card"><div class="k">AI proxied</div><div class="v" id="proxied">-</div></div>
+    <div class="card"><div class="k">Failovers</div><div class="v" id="failovers">-</div></div>
+    <div class="card"><div class="k">Upstream errors</div><div class="v" id="upstream_errors">-</div></div>
+    <div class="card"><div class="k">Rate limited (429)</div><div class="v" id="rate_limited">-</div></div>
+    <div class="card"><div class="k">Unauthorized (401)</div><div class="v" id="unauthorized">-</div></div>
+    <div class="card"><div class="k">Cache hits</div><div class="v" id="cache_hits">-</div></div>
   </div>
   <h2>Throughput</h2>
   <div class="spark"><svg id="spark" viewBox="0 0 300 90" preserveAspectRatio="none"></svg></div>
   <h2>AI backends</h2>
   <div id="backends"></div>
+  <h2>API keys</h2>
+  <div id="keys"><p class="empty">No named key yet.</p></div>
+  <p id="meta"></p>
 </main>
 <script src="/_ferrum/dashboard.js"></script>
 </body>
