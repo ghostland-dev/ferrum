@@ -20,6 +20,12 @@ Ferrum lists every problem at once, then exits. Common messages:
 | `TLS_CERT_FILE and TLS_KEY_FILE must be set together` | One of the two is missing |
 | `cannot load TLS certificate or key` | Wrong path, unreadable file, or key and certificate don't match |
 | `invalid REDIS_URL` | Use `redis://host:6379`, `rediss://…` or `unix:///path` |
+| `MODEL_ROUTES: line N: …` or `MODEL_ROUTES_FILE: line N: …` | A route is wrong: `*` not at the end, no backend URL, a bad URL, a pattern listed twice, or the reserved name `default` |
+| `set either MODEL_ROUTES or MODEL_ROUTES_FILE, not both` | Pick one source for routes |
+| `set either ACME_DOMAINS or TLS_CERT_FILE / TLS_KEY_FILE, not both` | Automatic certificates and certificate files are exclusive |
+| `ACME_DOMAINS: "*.example.com" is not a valid domain name` | Wildcards need a DNS challenge, which Ferrum doesn't do. List each name |
+| `ACME_CACHE_DIR …: Permission denied` | The cache folder must be writable by the Ferrum user |
+| `OTEL_EXPORTER_OTLP_ENDPOINT: … must start with http:// or https://` | Give the full URL, for example `http://otel-collector:4318` |
 
 ## `401 unauthorized`
 
@@ -89,6 +95,44 @@ No backend could be reached.
   are local (or `503` with `REDIS_FAIL_OPEN=false`).
 * `ferrum_shared_limits` is `0`: Ferrum isn't connected right now. Check the URL, password, network policy and TLS.
 * Redis is slow: each request waits at most 250 ms for it, then falls back. Keep Redis close to Ferrum.
+
+## A request goes to the wrong backends
+
+With model routes, check `"model"` in the access log (`-` means the field wasn't read: not a `POST`, not JSON, or no
+`model` field) and the `routes` list in `/_ferrum/stats`. An exact name beats a prefix, and the longest prefix wins.
+Names are compared exactly, including case and tags: `llama3` doesn't match `llama3:8b`, use `llama3*`.
+
+## `404` with `model_not_found`
+
+`MODEL_ROUTES_STRICT=true` and no route matches the requested model. Add a route, fix the model name in the client, or
+turn strict mode off so unknown models go to `UPSTREAM_URLS`.
+
+## Token counters stay at zero
+
+* Streamed OpenAI-format requests only carry usage when the client sends `"stream_options": {"include_usage": true}`.
+* The backend must report usage (see the [formats recognised](OBSERVABILITY.md#token-usage)). Some proxies in front of
+  models strip it.
+* Errors, streams cut before the end and cache hits are not counted.
+
+## No traces in my tracing backend
+
+* Check that `ferrum --check-config` shows `tracing … OpenTelemetry to …`.
+* The endpoint is the OTLP **HTTP** port (4318), not gRPC (4317). With `OTEL_EXPORTER_OTLP_ENDPOINT`, Ferrum adds
+  `/v1/traces`; with `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, give the full URL.
+* Spans are sent in batches every 5 seconds by default; wait a moment.
+* `OTEL_TRACES_SAMPLER_ARG=0` keeps no new trace.
+* Export failures are logged as `OTLP export exhausted retries` (target `opentelemetry-otlp`) and
+  `BatchSpanProcessor.ExportError` (target `opentelemetry_sdk`). Requests keep working; only spans are lost.
+
+## Automatic certificates are not issued
+
+* Look for `automatic certificate for …` errors in the logs. Ferrum retries on its own.
+* The domain must resolve to this server and port 443 must reach Ferrum directly, without a proxy or load balancer
+  that terminates TLS. Port 80 isn't used, so opening it doesn't help.
+* `too many certificates already issued`: you hit Let's Encrypt's weekly limit, usually because `ACME_CACHE_DIR`
+  wasn't persistent. Make it a volume, test with `ACME_DIRECTORY=letsencrypt-staging`, and wait for the limit to reset.
+* Until the first certificate arrives, HTTPS connections fail with a handshake error. This is expected for a few
+  seconds after the first start.
 
 ## A file change was not applied
 

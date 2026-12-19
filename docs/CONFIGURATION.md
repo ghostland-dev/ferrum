@@ -1,7 +1,7 @@
 # Configuration
 
-Ferrum is configured with environment variables, plus three optional files that are reloaded while it runs
-(API keys, backend list, TLS certificate). Copy `.env.example` to get started, and run `ferrum --check-config`
+Ferrum is configured with environment variables, plus four optional files that are reloaded while it runs
+(API keys, backend list, model routes, TLS certificate). Copy `.env.example` to get started, and run `ferrum --check-config`
 to validate a setup before you deploy it. The [interactive docs](https://ghostland-dev.github.io/ferrum/#configure)
 include a generator that writes the variables for you.
 
@@ -16,6 +16,7 @@ Ferrum refuses to start when a value is invalid and lists every problem at once.
 | `DASHBOARD` | `true` | Serve the dashboard at `/_ferrum`. Set `false` to remove it. |
 | `TLS_CERT_FILE` | | PEM certificate chain. Enables HTTPS with HTTP/2. Set together with `TLS_KEY_FILE`. |
 | `TLS_KEY_FILE` | | PEM private key (PKCS#8, PKCS#1 or SEC1). |
+| `ACME_DOMAINS` | | Get certificates automatically for these domains, comma separated. See [Automatic certificates](#automatic-certificates). Use it instead of `TLS_CERT_FILE`. |
 | `MAX_CONCURRENCY` | `1024` | Requests processed at the same time. Beyond that Ferrum answers `503` right away. |
 | `MAX_BODY_BYTES` | `10485760` | Largest accepted request body (10 MiB). |
 | `REQUEST_TIMEOUT_SECS` | `300` | Time allowed on `/v1/*` until the backend's response headers arrive. A stream that has started is never cut. |
@@ -34,6 +35,35 @@ Ferrum refuses to start when a value is invalid and lists every problem at once.
 | `HEALTH_CHECK_INTERVAL_SECS` | `0` | Probe every backend at this interval. `0` keeps passive detection only (a backend is paused when a real request fails). |
 | `HEALTH_CHECK_PATH` | `/` | Path probed by health checks, for example `/health` for vLLM or TGI. Any status below 500 counts as healthy. |
 | `HEALTH_CHECK_TIMEOUT_SECS` | `2` | Timeout of one probe, also used by `/readyz`. |
+
+## Routing by model name
+
+By default every request goes to the backends of `UPSTREAM_URLS`. Model routes send requests to a different pool
+depending on the `model` field of the JSON body, so one endpoint can serve a large model on GPU servers and
+embeddings on CPU servers.
+
+| Variable | Default | Description |
+|---|---|---|
+| `MODEL_ROUTES` | | Routes, one per line or separated by `;`. See the format below. |
+| `MODEL_ROUTES_FILE` | | Same format in a file, reloaded on change and on `SIGHUP`. Use it instead of `MODEL_ROUTES`. |
+| `MODEL_ROUTES_STRICT` | `false` | Answer `404` with the code `model_not_found` when a request names a model that no route matches, instead of sending it to `UPSTREAM_URLS`. |
+
+```text
+# pattern            backends, comma separated
+llama3.1:70b         http://gpu1:8000,http://gpu2:8000
+llama3*              http://gpu3:8000
+text-embedding-*     http://cpu1:8000,http://cpu2:8000
+```
+
+* A pattern is an exact model name, or a prefix ending with `*`. A `*` anywhere else is refused.
+* An exact match wins, then the longest matching prefix, then `UPSTREAM_URLS` (the route named `default`).
+* Requests with no `model` field, with a body that is not JSON, or with a `GET` method use `UPSTREAM_URLS`, even in strict mode.
+* Each route has its own balancing, failover and health checks, with the same `LB_STRATEGY`. Failover stays inside the route: a request for `llama3*` is never sent to a CPU server.
+* A backend listed in several routes is one backend: its health, active requests and counters are shared.
+* Only the top-level `model` field is read, and only when the body is valid JSON. The body is forwarded unchanged.
+
+When the routes change, Ferrum validates them completely before switching; if a line is wrong, the previous routes
+stay active. Request and token counters of a route are kept as long as its pattern doesn't change.
 
 ## Access control
 
@@ -65,6 +95,29 @@ grafana      sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266
 When the file changes, Ferrum validates it completely before switching. If any line is wrong, the previous keys stay
 active, the error is logged and `ferrum_config_reload_errors_total` increases. Counters and quotas of a key are kept
 across reloads as long as its name doesn't change.
+
+## Automatic certificates
+
+With `ACME_DOMAINS`, Ferrum gets certificates from Let's Encrypt (or any ACME server), serves them, and renews them
+before they expire. It answers the TLS-ALPN-01 challenge on its own HTTPS port, so no port 80 and no other process
+are needed.
+
+| Variable | Default | Description |
+|---|---|---|
+| `ACME_DOMAINS` | | Domains of the certificate, comma separated. Each must point to this server. Wildcards are not supported (they need a DNS challenge). |
+| `ACME_CONTACT` | | Email addresses for the ACME account, comma separated. Let's Encrypt uses them to warn you about problems. `mailto:` is added when missing. |
+| `ACME_CACHE_DIR` | `acme-cache` | Where the account key and certificates are kept. It must be writable and survive restarts, otherwise every restart asks for a new certificate and you will hit the rate limits. |
+| `ACME_DIRECTORY` | `letsencrypt` | `letsencrypt`, `letsencrypt-staging` (for tests: certificates browsers don't trust, much higher limits) or the `https://` URL of another ACME server, such as step-ca. |
+| `ACME_CA_FILE` | | PEM file with the CA to trust when talking to a private ACME server. By default the public web roots are used. |
+
+Requirements and limits:
+
+* The certificate authority connects to port 443 of every domain. Ferrum must listen on 443, or a port forward or load
+  balancer must send TCP traffic for 443 to it without terminating TLS.
+* The first certificate is requested at start-up. Until it arrives, HTTPS connections fail. With Let's Encrypt this
+  usually takes a few seconds.
+* Let's Encrypt allows 5 certificates for the same set of names per week. Test with `ACME_DIRECTORY=letsencrypt-staging` first.
+* In a cluster, see [Clustering](CLUSTERING.md#https-in-a-cluster).
 
 ## Cluster
 
@@ -100,11 +153,29 @@ embeddings, classification); a chat with sampling would always return the first 
 | Variable | Default | Description |
 |---|---|---|
 | `LOG_FORMAT` | `text` | `json` writes one JSON object per line, ready for Loki, Elasticsearch or Datadog. |
-| `ACCESS_LOG` | `true` | One line per request with request id, client IP, method, path, status, duration, key name, backend and cache status. |
+| `ACCESS_LOG` | `true` | One line per request with request id, client IP, method, path, status, duration, key name, backend, model, cache status and trace id. |
 | `RUST_LOG` | `info` | Log filter, for example `warn` or `info,ferrum::access=off`. |
 | `DRAIN_SECS` | `0` | On `SIGTERM`, `/readyz` answers `503` for this long before Ferrum stops accepting connections, so load balancers stop sending traffic first. Use 5 to 10 in Kubernetes. |
 | `SHUTDOWN_TIMEOUT_SECS` | `30` | After the drain, time given to requests and streams in progress before they are closed. |
-| `RELOAD_INTERVAL_SECS` | `5` | How often the keys file, backend file and certificate are checked for changes. |
+| `RELOAD_INTERVAL_SECS` | `5` | How often the keys file, backend file, routes file and certificate are checked for changes. |
+
+## Tracing (OpenTelemetry)
+
+Tracing is off until an OTLP endpoint is set. Ferrum then exports one span per request and one per backend attempt
+over OTLP/HTTP with protobuf, and sends the W3C `traceparent` header to backends. See
+[Observability](OBSERVABILITY.md#opentelemetry-traces).
+
+| Variable | Default | Description |
+|---|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | | Collector base URL, for example `http://otel-collector:4318`. Spans are sent to `/v1/traces` under it. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | | Full traces URL. Takes precedence over the variable above. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | | Extra headers for the collector, for example `authorization=Bearer abc`. |
+| `OTEL_SERVICE_NAME` | `ferrum` | `service.name` of the spans. |
+| `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Share of new traces that are kept, from `0` to `1`. A request that arrives with a sampled trace context from a trusted proxy is always kept. |
+| `OTEL_SDK_DISABLED` | `false` | `true` turns tracing off even when an endpoint is set. |
+
+Other standard `OTEL_EXPORTER_OTLP_*` and `OTEL_BSP_*` variables (timeouts, batch size, export delay) are honoured.
+gRPC export is not available; use the HTTP port of your collector (4318 by default).
 
 ## Command line
 
@@ -120,7 +191,7 @@ embeddings, classification); a chat with sampling would always return the first 
 
 | Signal | Effect |
 |---|---|
-| `SIGHUP` | Reload the keys file, the backend file and the TLS certificate now. |
+| `SIGHUP` | Reload the keys file, the backend file, the routes file and the TLS certificate now. |
 | `SIGTERM`, `SIGINT` | Drain, then shut down gracefully. |
 
 ## Examples
@@ -132,7 +203,18 @@ LB_STRATEGY=least_conn HEALTH_CHECK_INTERVAL_SECS=5 HEALTH_CHECK_PATH=/health \
 API_KEYS_FILE=/etc/ferrum/keys ADMIN_KEYS=$(openssl rand -hex 32) \
 ./ferrum
 
-# HTTPS without a proxy in front
+# HTTPS without a proxy in front, with your certificate
 TLS_CERT_FILE=/etc/ferrum/fullchain.pem TLS_KEY_FILE=/etc/ferrum/privkey.pem \
 BIND=0.0.0.0:443 API_KEYS=$(openssl rand -hex 32) ./ferrum
+
+# HTTPS with automatic certificates from Let's Encrypt
+ACME_DOMAINS=ai.example.com ACME_CONTACT=ops@example.com ACME_CACHE_DIR=/var/lib/ferrum/acme \
+BIND=0.0.0.0:443 API_KEYS=$(openssl rand -hex 32) ./ferrum
+
+# A 70B model on two GPU servers, embeddings on CPU servers, everything else on a small model,
+# traces sent to an OpenTelemetry collector
+UPSTREAM_URLS=http://small:11434 \
+MODEL_ROUTES="llama3.1:70b http://gpu1:8000,http://gpu2:8000; text-embedding-* http://cpu1:8000" \
+OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 \
+API_KEYS_FILE=/etc/ferrum/keys ./ferrum
 ```

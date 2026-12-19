@@ -12,7 +12,7 @@ A fresh Ferrum with no configuration is closed:
 * Keys shorter than 16 characters are refused at start-up.
 * Every response carries a strict Content Security Policy, HSTS, `X-Frame-Options: DENY`, `nosniff`,
   `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy` and `Permissions-Policy`.
-* `X-Forwarded-For` and incoming request ids are ignored unless `TRUST_PROXY=true`.
+* `X-Forwarded-For`, incoming request ids and incoming trace contexts (`traceparent`) are ignored unless `TRUST_PROXY=true`.
 * Request bodies are capped at 10 MiB, concurrency at 1024, and each IP at 20 requests per second on `/v1/*`.
 
 ## Threats and mitigations
@@ -28,6 +28,9 @@ A fresh Ferrum with no configuration is closed:
 | Response cache leaking data between tenants | Cache entries are scoped per key name; only `200` non-streamed answers are stored; off by default. |
 | Eavesdropping | Native TLS 1.2 and 1.3 with rustls (no OpenSSL), HTTP/2, post-quantum hybrid key exchange (X25519MLKEM768) offered first to clients that support it. HSTS by default. |
 | Log injection or secret leakage in logs | Keys never appear in logs or metrics, only key names. Incoming request ids are validated (charset and length) before being reused. |
+| Secrets or prompts leaking into traces | Spans hold the method, path, status, key name, model name, backend address and token counts. Never the key, headers, prompt or answer. Tracing is off unless you set an endpoint. |
+| Forged trace context | An incoming `traceparent` is ignored unless `TRUST_PROXY=true`, so outside clients can't attach requests to your traces or force sampling. |
+| Certificate private keys on disk | With `ACME_DOMAINS`, the ACME account key and certificate keys are written to `ACME_CACHE_DIR`. Give that folder to the Ferrum user only (`chmod 700`), and back it up like any private key. |
 | XSS, clickjacking, MIME sniffing | Strict CSP (scripts from `'self'` only), `X-Frame-Options: DENY`, `nosniff`. The dashboard builds its DOM with `textContent` only. |
 | Bad configuration pushed live | Every reload is fully validated; an invalid file is refused and the previous version stays active. `--check-config` lets CI catch errors before deployment. |
 | Memory corruption | Ferrum's own code contains no `unsafe` block. |
@@ -38,23 +41,23 @@ A fresh Ferrum with no configuration is closed:
 
 Be clear about these before relying on Ferrum alone:
 
-* **No automatic certificates.** Ferrum serves HTTPS with the certificate you give it and reloads it when the file
-  changes, but it doesn't talk to Let's Encrypt. Use cert-manager, certbot, or Caddy in front.
+* **No automatic certificates in a cluster.** `ACME_DOMAINS` works for one instance with port 443 reachable. For
+  several instances or wildcard names, use cert-manager, certbot with a DNS challenge, or your load balancer.
 * **No user accounts, OAuth or JWT.** Authentication is by API key. For per-user identity, put your own service or an
   identity-aware proxy in front and give each service its own key.
 * **No inspection of prompts or answers.** There is no content filtering, PII redaction or prompt-injection detection.
 * **No WAF.** Use your cloud provider's or a dedicated one if you need request filtering.
-* **No encryption at rest**, because Ferrum stores nothing on disk.
+* **No encryption at rest.** Ferrum stores nothing on disk, except the ACME cache when automatic certificates are on.
 * **Rate limit windows are approximate.** Redis windows are fixed, so a client can briefly reach up to twice the limit
   across a window boundary.
-* **No independent security audit** has been done yet. The code is small (about 3,000 lines of Rust) and open to review.
+* **No independent security audit** has been done yet. The code is small (about 4,500 lines of Rust, tests included) and open to review.
 
 ## Production checklist
 
 - [ ] Keys generated with `openssl rand -hex 32`, stored as `sha256:` digests in `API_KEYS_FILE`, mounted from a secret
 - [ ] One key per client or service, so you can revoke and monitor them separately
 - [ ] `ADMIN_KEYS` set and used only by Prometheus and operators
-- [ ] HTTPS on, either with `TLS_CERT_FILE` / `TLS_KEY_FILE` or a proxy in front
+- [ ] HTTPS on, with `TLS_CERT_FILE` / `TLS_KEY_FILE`, `ACME_DOMAINS` (single instance) or a proxy in front
 - [ ] `TRUST_PROXY=true` **only** if Ferrum is reachable solely through that proxy
 - [ ] Backends on a private network, never reachable without going through Ferrum
 - [ ] `KEY_RATE_LIMIT_RPM`, `RATE_LIMIT_RPS`, `MAX_BODY_BYTES`, `MAX_CONCURRENCY` sized for your traffic
@@ -84,5 +87,5 @@ provenance attestations and an SBOM:
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify oci://ghcr.io/ghostland-dev/ferrum:0.3.0 --owner ghostland-dev
+gh attestation verify oci://ghcr.io/ghostland-dev/ferrum:0.4.0 --owner ghostland-dev
 ```

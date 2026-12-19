@@ -16,7 +16,7 @@
 
 <header class="nav">
   <div class="wrap nav-inner">
-    <a class="brand" href="#top" aria-label="Ferrum home"><img src="logo.svg" alt="" width="30" height="30"><span>Ferrum</span><em>v0.3</em></a>
+    <a class="brand" href="#top" aria-label="Ferrum home"><img src="logo.svg" alt="" width="30" height="30"><span>Ferrum</span><em>v0.4</em></a>
     <nav aria-label="Sections">
       <a href="#why">Why</a>
       <a href="#use-cases">Use cases</a>
@@ -70,9 +70,13 @@
       <article class="card"><b>03</b><h3>Health-aware balancing</h3><p>Round-robin or least-connections. Active health checks take a backend out and bring it back without waiting for user traffic.</p></article>
       <article class="card"><b>04</b><h3>Keys built for teams</h3><p>Named keys with roles and per-key quotas, stored as SHA-256 hashes and compared in constant time. Separate admin keys for monitoring.</p></article>
       <article class="card"><b>05</b><h3>Limits that hold across a cluster</h3><p>With Redis, rate limits and quotas are shared by every instance. If Redis goes away, you choose: local limits or refuse traffic.</p></article>
-      <article class="card"><b>06</b><h3>Changes without restarts</h3><p>Keys, backends and the TLS certificate reload live. An invalid file is refused and the previous one keeps working. <code>SIGTERM</code> drains traffic first.</p></article>
+      <article class="card"><b>06</b><h3>Changes without restarts</h3><p>Keys, backends, model routes and the TLS certificate reload live. An invalid file is refused and the previous one keeps working. <code>SIGTERM</code> drains traffic first.</p></article>
       <article class="card"><b>07</b><h3>Native HTTPS</h3><p>TLS 1.2 and 1.3 with HTTP/2 through rustls, post-quantum key exchange offered first. Certificates renewed on disk are picked up on their own.</p></article>
-      <article class="card"><b>08</b><h3>Observability included</h3><p>Latency histograms per backend, counters per key, JSON access logs with request ids carried to your backends, and a live dashboard.</p></article>
+      <article class="card"><b>08</b><h3>Observability included</h3><p>Latency histograms per backend, counters per key, JSON access logs with request and trace ids, and a live dashboard.</p></article>
+      <article class="card"><b>09</b><h3>Routing by model name</h3><p>One URL, several pools. <code>llama3.1:70b</code> goes to the GPU servers, <code>text-embedding-*</code> to CPU servers, each with its own balancing and failover.</p></article>
+      <article class="card"><b>10</b><h3>Token usage per key</h3><p>Prompt and completion tokens read from the backends' own answers, counted per key, backend and route. Nothing estimated.</p></article>
+      <article class="card"><b>11</b><h3>Automatic certificates</h3><p>Set <code>ACME_DOMAINS</code> and Ferrum gets its certificate from Let's Encrypt on port 443 and renews it before it expires. No certbot, no port 80.</p></article>
+      <article class="card"><b>12</b><h3>Traces to the model server</h3><p>OpenTelemetry spans for each request and each backend attempt, with the W3C <code>traceparent</code> sent on so vLLM's own spans join the trace.</p></article>
     </div>
   </div>
 </section>
@@ -157,10 +161,14 @@
         <label>Admin key <small>for Prometheus and the dashboard only (ADMIN_KEYS)</small><input name="ADMIN_KEYS" placeholder="recommended">
           <button type="button" class="link" id="gen-admin">+ generate</button></label>
         <label>Redis <small>shares limits across instances (REDIS_URL)</small><input name="REDIS_URL" placeholder="redis://redis:6379 (optional)"></label>
+        <label>Model routes <small>pattern and backends, one route per line (MODEL_ROUTES)</small>
+          <textarea name="MODEL_ROUTES" rows="2" placeholder="llama3.1:70b http://gpu1:8000,http://gpu2:8000 (optional)"></textarea></label>
+        <label>Automatic HTTPS <small>domains for Let's Encrypt (ACME_DOMAINS)</small><input name="ACME_DOMAINS" placeholder="ai.example.com (optional)"></label>
         <div class="row">
-          <label>TLS certificate <small>TLS_CERT_FILE</small><input name="TLS_CERT_FILE" placeholder="optional"></label>
+          <label>TLS certificate <small>or your own (TLS_CERT_FILE)</small><input name="TLS_CERT_FILE" placeholder="optional"></label>
           <label>TLS key <small>TLS_KEY_FILE</small><input name="TLS_KEY_FILE" placeholder="optional"></label>
         </div>
+        <label>Traces <small>OpenTelemetry collector, HTTP (OTEL_EXPORTER_OTLP_ENDPOINT)</small><input name="OTEL_EXPORTER_OTLP_ENDPOINT" placeholder="http://otel-collector:4318 (optional)"></label>
         <label>Upstream key <small>sent to backends, never to clients (UPSTREAM_API_KEY)</small><input name="UPSTREAM_API_KEY" placeholder="optional"></label>
         <div class="row">
           <label>Drain on shutdown (s) <small>DRAIN_SECS</small><input name="DRAIN_SECS" type="number" min="0" value="0"></label>
@@ -245,7 +253,7 @@ docker compose exec ollama ollama pull llama3</code></pre>
   <div class="wrap">
     <p class="eyebrow">Honest comparison</p>
     <h2>How Ferrum compares</h2>
-    <p class="sub">Built-in features without third-party plugins, as of Ferrum 0.3. <span class="y">✓</span> built in, <span class="p">◐</span> possible with extra configuration, modules, paid editions or plugins, <span class="n">✗</span> not provided.</p>
+    <p class="sub">Built-in features without third-party plugins, as of Ferrum 0.4. <span class="y">✓</span> built in, <span class="p">◐</span> possible with extra configuration, modules, paid editions or plugins, <span class="n">✗</span> not provided.</p>
     <div class="table-wrap">
       <table class="tbl cmp" id="cmp"></table>
     </div>
@@ -283,12 +291,12 @@ helm install ferrum deploy/helm/ferrum --set keys.existingSecret=ferrum-keys</co
     <h2>What works today, what's being built</h2>
     <p class="sub">Everything in <i>Available</i> is implemented and covered by the end-to-end test suite (<code>scripts/smoke.sh</code>), which runs the real binary against real processes on every commit. Breaking changes before 1.0 are listed in the changelog.</p>
     <div class="board">
-      <div class="col ok"><h3>Available <span>v0.3</span></h3><ul id="st-available"></ul></div>
+      <div class="col ok"><h3>Available <span>v0.4</span></h3><ul id="st-available"></ul></div>
       <div class="col wip"><h3>Next up <span>building</span></h3><ul id="st-next"></ul></div>
       <div class="col plan"><h3>Planned <span>later</span></h3><ul id="st-planned"></ul></div>
     </div>
     <div class="callout">
-      <b>Known limitations.</b> No automatic certificates (ACME). <code>/v1/*</code> bodies are held in memory up to <code>MAX_BODY_BYTES</code>. Shared limits use fixed windows, which can briefly allow up to twice the limit at a window boundary. The response cache is per instance. No independent security audit yet.
+      <b>Known limitations.</b> Automatic certificates work for one instance with port 443 reachable (no wildcards, no clusters). Token counts come from the backends, so a server that doesn't report usage isn't counted, and counters are per instance. Traces are exported over OTLP/HTTP only. <code>/v1/*</code> bodies are held in memory up to <code>MAX_BODY_BYTES</code>. Shared limits use fixed windows, which can briefly allow up to twice the limit at a window boundary. The response cache is per instance. No independent security audit yet.
     </div>
   </div>
 </section>

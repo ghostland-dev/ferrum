@@ -1,7 +1,8 @@
 # Observability
 
-Ferrum gives you four views of what it is doing: Prometheus metrics, a JSON stats endpoint, the built-in dashboard and
-structured logs. Every request carries an id that ties them together.
+Ferrum gives you five views of what it is doing: Prometheus metrics, a JSON stats endpoint, the built-in dashboard,
+structured logs and OpenTelemetry traces. Every request carries an id, and a trace id when tracing is on, that ties
+them together.
 
 ## Prometheus
 
@@ -51,8 +52,35 @@ Prometheus Operator (`serviceMonitor.enabled=true`).
 | `ferrum_backend_response_seconds` | histogram | `backend` | Time until the last byte (full generation time). |
 | `ferrum_key_requests_total` | counter | `key` | Authenticated `/v1` requests per key name. |
 | `ferrum_key_rate_limited_total` | counter | `key` | Requests refused by that key's quota. |
+| `ferrum_key_prompt_tokens_total`, `ferrum_key_completion_tokens_total` | counter | `key` | Tokens used by the key, as reported by the backends. |
+| `ferrum_backend_prompt_tokens_total`, `ferrum_backend_completion_tokens_total` | counter | `backend` | Tokens processed by the backend. |
+| `ferrum_route_requests_total` | counter | `route` | Requests sent to each [model route](CONFIGURATION.md#routing-by-model-name). `default` is `UPSTREAM_URLS`. |
+| `ferrum_route_prompt_tokens_total`, `ferrum_route_completion_tokens_total` | counter | `route` | Tokens per model route. |
 
 Histogram buckets go from 5 ms to 300 s, which covers both static files and long generations.
+
+### Token usage
+
+Ferrum reads the token counts that the backend writes at the end of each successful response (status 2xx, streamed or
+not) and adds them to the key, the backend and the route. Nothing is estimated: if the backend doesn't report usage,
+nothing is counted. Three formats are recognised:
+
+| Format | Fields | Servers |
+|---|---|---|
+| OpenAI | `usage.prompt_tokens`, `usage.completion_tokens` | vLLM, TGI, llama.cpp server, LocalAI, Ollama `/v1`, OpenAI |
+| Ollama native | `prompt_eval_count`, `eval_count` | Ollama `/api/chat`, `/api/generate` |
+| Anthropic style | `input_tokens`, `output_tokens` | Servers that follow that format |
+
+Points to know:
+
+* **OpenAI-format streams only include usage when the client asks for it** with
+  `"stream_options": {"include_usage": true}`. Without it, streamed requests to vLLM or OpenAI-compatible servers are
+  not counted. Non-streamed requests and Ollama's native API always include usage.
+* Only the last 16 KiB of a response are read, so the cost doesn't grow with the length of the answer.
+* Answers from the response cache are not counted again: no tokens were used.
+* A stream cut before its end (client gone, backend error) is not counted, because the usage comes last.
+* Counters live in each instance. In a cluster, sum them in Prometheus. They restart at zero with the process, like
+  every Prometheus counter.
 
 ### Useful queries
 
@@ -73,6 +101,12 @@ topk(10, sum by (key) (rate(ferrum_key_requests_total[5m])))
 # Cache hit ratio
 sum(rate(ferrum_cache_hits_total[5m]))
   / (sum(rate(ferrum_cache_hits_total[5m])) + sum(rate(ferrum_cache_misses_total[5m])))
+
+# Tokens used by each key over the last 30 days
+sum by (key) (increase(ferrum_key_prompt_tokens_total[30d]) + increase(ferrum_key_completion_tokens_total[30d]))
+
+# Generated tokens per second per model route
+sum by (route) (rate(ferrum_route_completion_tokens_total[5m]))
 ```
 
 ### Suggested alerts
@@ -88,14 +122,15 @@ Ready-made rules are in [`deploy/prometheus/alerts.yml`](../deploy/prometheus/al
 | `FerrumSlowFirstByte` | p95 time to first byte above 10 s for 10 minutes |
 | `FerrumHeavyRateLimiting` | more than 5 requests per second are refused by limits |
 | `FerrumRedisErrors` | Redis errors keep happening for 5 minutes |
-| `FerrumConfigReloadFailed` | a keys, backend or certificate file was refused |
+| `FerrumConfigReloadFailed` | a keys, backend, routes or certificate file was refused |
 | `FerrumConcurrencySaturated` | in-flight requests stay above 90% of `MAX_CONCURRENCY` |
 
 ## Stats endpoint and dashboard
 
 `GET /_ferrum/stats` returns the same information as JSON (see the [API reference](API.md#_ferrumstats)). The dashboard
 at `/_ferrum` polls it every 2 seconds and shows request counters, active streams, cache hits, each backend with its
-state, active requests, errors and p95 time to first byte, and the traffic of each API key. Paste an admin key to
+state, active requests, errors, p95 time to first byte and tokens, each model route, and the traffic and tokens of
+each API key. Paste an admin key to
 open it. The key stays in the browser tab only.
 
 The dashboard shows one instance. For a cluster, use Prometheus and Grafana.
@@ -107,7 +142,8 @@ Logs go to standard error. `LOG_FORMAT=json` writes one JSON object per line:
 ```json
 {"timestamp":"2026-12-19T15:32:39.157Z","level":"INFO","message":"request","request_id":"facbbd-3ae5-12",
  "client_ip":"10.0.4.17","method":"POST","path":"/v1/chat/completions","status":200,"duration_ms":182.4,
- "key":"web-app","backend":"http://gpu2:8000","cache":"miss","target":"ferrum::access"}
+ "key":"web-app","backend":"http://gpu2:8000","cache":"miss","model":"llama3.1:70b",
+ "trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","target":"ferrum::access"}
 ```
 
 | Field | Meaning |
@@ -118,6 +154,8 @@ Logs go to standard error. `LOG_FORMAT=json` writes one JSON object per line:
 | `key` | Key name (never the key itself), `-` when unauthenticated |
 | `backend` | Backend that answered, `-` for other routes |
 | `cache` | `hit`, `miss` or `-` |
+| `model` | The `model` field of the request body, `-` when absent or not read |
+| `trace_id` | OpenTelemetry trace id, `-` when tracing is off or the trace is not sampled |
 
 Access lines have the target `ferrum::access`. `/healthz` and `/readyz` are not logged so probes don't flood the
 output, but they are counted in the metrics. To keep only warnings and errors: `RUST_LOG=warn`. To keep application
@@ -127,18 +165,60 @@ Other events worth watching in the logs:
 
 | Message starts with | Level | Meaning |
 |---|---|---|
-| `backend … unreachable` | warn | Connection to a backend failed; it is paused for the cooldown and the next one is tried |
+| `backend … unreachable` | error | Connection to a backend failed; it is paused for the cooldown and the next one is tried |
 | `backend … returned 503, failing over` | warn | A backend answered 502, 503 or 504 and another one was tried |
 | `health check: backend … unreachable` / `answered 5xx` | warn | An active health check failed; the backend is paused |
 | `health check: backend … is back` | info | A paused backend passed a health check |
-| `API keys reloaded`, `backend list reloaded`, `TLS certificate reloaded` | info | A file change was applied |
+| `API keys reloaded`, `backend list reloaded`, `model routes reloaded`, `TLS certificate reloaded` | info | A file change was applied |
+| `certificate issued for …`, `certificate for … loaded from the cache` | info | Automatic certificates are being served |
+| `automatic certificate for …` | error | Getting or renewing a certificate failed; it is retried |
 | `… not reloaded, keeping the previous ones` | error | A file is invalid; the previous version stays active |
 | `connected to Redis` | info | Limits are shared across instances |
 | `Redis unavailable`, `Redis error, using fallback` | warn | Limits fall back to local ones (or `503` when fail-closed) |
 | `draining`, `graceful shutdown`, `shutdown complete` | info | Shutdown progress |
 
+## OpenTelemetry traces
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to the HTTP endpoint of an OpenTelemetry collector (or of Jaeger, Grafana Tempo,
+Honeycomb, Datadog and other backends that accept OTLP/HTTP) and Ferrum exports:
+
+* a **server span** per request (`POST /v1/*`, `GET static`…) with the method, path, status, client address, request
+  id and key name;
+* a **client span** per backend attempt, child of the first, with the backend address, attempt number, status, model,
+  route, and the token counts once the response has finished. A failover shows as two client spans. The span stays
+  open until the last byte of the stream, so its length is the full generation time.
+
+Each backend request carries a W3C `traceparent` header pointing at its client span. vLLM (with
+`--otlp-traces-endpoint`), TGI and other instrumented servers attach their own spans to it, so one trace runs from
+the edge to the model server.
+
+```yaml
+# Minimal collector that forwards to Tempo
+receivers:
+  otlp:
+    protocols:
+      http: { endpoint: 0.0.0.0:4318 }
+exporters:
+  otlphttp: { endpoint: http://tempo:4318 }
+service:
+  pipelines:
+    traces: { receivers: [otlp], exporters: [otlphttp] }
+```
+
+Behaviour worth knowing:
+
+* An incoming `traceparent` is followed only with `TRUST_PROXY=true`, for the same reason as `X-Request-Id`: otherwise
+  any client could join or flood your traces. Without it, each request starts a new trace.
+* `/healthz` and `/readyz` produce no spans.
+* Spans are exported in batches by a background thread. If the collector is down, spans are dropped after the queue
+  fills (2048 by default); requests are never slowed or failed by tracing.
+* Sampling uses `OTEL_TRACES_SAMPLER_ARG` for new traces and follows the parent's decision otherwise.
+* The spans follow the OpenTelemetry HTTP and GenAI conventions where they apply (`http.request.method`,
+  `http.response.status_code`, `server.address`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`,
+  `gen_ai.usage.output_tokens`). Ferrum-specific attributes start with `ferrum.`.
+
 ## Tracing a request across services
 
-Search for the `x-request-id` in your logs. With `TRUST_PROXY=true`, an id set by your ingress is kept, so the same
-id appears in the ingress logs, in Ferrum's access log and in the model server's logs (vLLM and most servers log
-incoming request ids).
+With OpenTelemetry, open the trace from the `trace_id` of the access log. Without it, search for the `x-request-id` in
+your logs. With `TRUST_PROXY=true`, an id set by your ingress is kept, so the same id appears in the ingress logs, in
+Ferrum's access log and in the model server's logs (vLLM and most servers log incoming request ids).

@@ -12,7 +12,9 @@ load balancer. This page covers what is shared, what isn't, and how to roll out 
 | Backend health | Each instance tracks its own view (passive failures and active checks) | Same, by design: an instance that can't reach a backend shouldn't use it, even if others can |
 | Response cache | Per instance | Per instance |
 | Metrics | Per instance, labelled with `instance` in `ferrum_build_info` | Same; aggregate them in Prometheus |
-| Keys and backends | Read from the environment and files on each instance | Same; distribute the files with a ConfigMap, Secret or config management |
+| Keys, backends, model routes | Read from the environment and files on each instance | Same; distribute the files with a ConfigMap, Secret or config management |
+| Token counters | Per instance | Per instance; sum them in Prometheus |
+| Traces | Each instance exports its own spans | Same; spans of one request share a trace id across instances and backends |
 
 ## Shared limits with Redis
 
@@ -55,13 +57,22 @@ In Kubernetes, set `DRAIN_SECS` a little above `readinessProbe.periodSeconds × 
 
 ## Changing keys and backends without a restart
 
-Mount the keys file and the backend file from a Secret or ConfigMap. Kubernetes updates mounted files in place,
+Mount the keys file, the backend file and the routes file from a Secret or ConfigMap. Kubernetes updates mounted files in place,
 Ferrum notices within `RELOAD_INTERVAL_SECS` and swaps the new version in atomically. A file with an error is
 refused and the previous version stays active, so a bad edit can't lock everyone out. You can also force a reload
 with `kill -HUP`.
 
 Remember that every instance reloads on its own: for a few seconds some instances may run the old keys and others
 the new ones. When you rotate a key, add the new one first, move clients over, then remove the old one.
+
+## HTTPS in a cluster
+
+Terminate TLS at your load balancer or ingress (with cert-manager in Kubernetes), or give each instance the same
+certificate files through a Secret: Ferrum reloads them when they change.
+
+Automatic certificates (`ACME_DOMAINS`) are meant for a single instance. With several instances behind one name, the
+certificate authority's validation connection can reach an instance other than the one that placed the order, and
+issuance fails. Sharing `ACME_CACHE_DIR` between instances does not fix this.
 
 ## Request ids across services
 
@@ -90,4 +101,6 @@ every log line.
 - [ ] `ADMIN_KEYS` separate from user keys, used by Prometheus only
 - [ ] `LOG_FORMAT=json` and logs shipped to your log platform
 - [ ] Prometheus scraping every instance, alerts from [Observability](OBSERVABILITY.md#suggested-alerts)
+- [ ] `OTEL_EXPORTER_OTLP_ENDPOINT` pointing to a collector if you use traces, `OTEL_TRACES_SAMPLER_ARG` lowered for high traffic
+- [ ] TLS at the load balancer, or the same certificate files on every instance (not `ACME_DOMAINS`)
 - [ ] A PodDisruptionBudget so node maintenance never takes every instance down at once

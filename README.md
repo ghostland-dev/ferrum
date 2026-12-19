@@ -46,14 +46,16 @@ Point it at your models and your `public/` folder and it is ready for production
 | **Keys built for teams** | Named keys with roles and per-key quotas, stored as SHA-256 hashes, reloaded live from a file. Separate admin keys for monitoring. |
 | **Cluster-wide limits** | With Redis, rate limits and quotas hold across every instance. If Redis goes away, you choose between local limits and refusing traffic. |
 | **Zero-downtime operations** | Keys, backend list and TLS certificate reload without restart; an invalid file is refused and the old one stays. `SIGTERM` drains traffic before closing. |
-| **Native HTTPS** | TLS 1.2 and 1.3 with HTTP/2 through rustls, post-quantum key exchange offered first. |
-| **Observability included** | Prometheus metrics with latency histograms per backend and counters per key, JSON access logs with request ids carried to your backends, a live dashboard. |
+| **Routing by model name** | One endpoint, several pools: send `llama3.1:70b` to your GPU servers and `text-embedding-*` to CPU servers, each with its own balancing and failover. |
+| **Token usage per key** | Prompt and completion tokens read from the backends' own answers (OpenAI, Ollama and Anthropic formats), counted per key, backend and route. |
+| **Native HTTPS, certificates included** | TLS 1.2 and 1.3 with HTTP/2 through rustls, post-quantum key exchange offered first. Bring your certificate, or let Ferrum get and renew one from Let's Encrypt. |
+| **Observability included** | Prometheus metrics with latency histograms, OpenTelemetry traces from the edge to the model server, JSON access logs with request and trace ids, a live dashboard. |
 | **Zero-buffer streaming** | Responses are relayed as they arrive and tagged `x-accel-buffering: no`, so a proxy in front won't hold tokens back. |
 | **Secure by default** | No key means no access. Strict CSP, HSTS and frame protections on every response. Client credentials are never forwarded to backends. |
 
 ### How it compares
 
-Built-in features without third-party plugins, as of Ferrum 0.3. ✅ built in, ◐ possible with extra configuration,
+Built-in features without third-party plugins, as of Ferrum 0.4. ✅ built in, ◐ possible with extra configuration,
 modules, paid editions or plugins, ✗ not provided.
 
 | | **Ferrum** | nginx | Caddy | LiteLLM proxy | Ollama alone |
@@ -67,16 +69,20 @@ modules, paid editions or plugins, ✗ not provided.
 | Per-key quotas | ✅ | ◐ | ◐ | ✅ | ✗ |
 | Rate limits shared across instances | ✅ | ◐ | ◐ | ✅ | ✗ |
 | Live reload of keys and backends | ✅ | ✅ | ✅ | ✅ | ✗ |
+| Routing by model name | ✅ | ◐ | ◐ | ✅ | ✗ |
+| Token usage per key | ✅ | ✗ | ✗ | ✅ | ✗ |
 | HTTPS with your certificate | ✅ | ✅ | ✅ | ◐ | ✗ |
-| Automatic certificates (ACME) | ✗ | ◐ | ✅ | ✗ | ✗ |
+| Automatic certificates (ACME) | ✅ | ◐ | ✅ | ✗ | ✗ |
 | Prometheus metrics | ✅ | ◐ | ✅ | ◐ | ✗ |
+| OpenTelemetry traces | ✅ | ◐ | ✅ | ✅ | ✗ |
 | Built-in dashboard | ✅ | ✗ | ✗ | ✅ | ✗ |
 | Spend tracking and budgets | ✗ | ✗ | ✗ | ✅ | ✗ |
 | Translation between provider APIs | ✗ | ✗ | ✗ | ✅ | ✗ |
 | Single binary, no runtime | ✅ | ✅ | ✅ | ✗ | ✅ |
 
-**When to pick something else:** for spend tracking, per-user budgets or one API over dozens of cloud providers, use
-LiteLLM. For automatic certificates, put Caddy in front or use cert-manager. Ferrum is a pass-through gateway for
+**When to pick something else:** for spend tracking in money, per-user budgets or one API over dozens of cloud
+providers, use LiteLLM. Ferrum counts tokens but doesn't price them or cut a key off at a budget. For certificates
+across a cluster or wildcard names, use cert-manager or your load balancer. Ferrum is a pass-through gateway for
 OpenAI-compatible backends, not a translation layer.
 
 ## Use cases
@@ -105,10 +111,22 @@ API_KEYS_FILE=/etc/ferrum/keys ./ferrum
 </details>
 
 <details>
-<summary><b>3. Give every team its own key and quota</b></summary>
+<summary><b>3. Several models behind one URL</b></summary>
+
+Clients keep one base URL and pick a model as usual. Ferrum reads the `model` field and sends the request to the
+servers that run it. Unknown models can be refused with an OpenAI-style `404`.
+```bash
+UPSTREAM_URLS=http://small:11434 \
+MODEL_ROUTES="llama3.1:70b http://gpu1:8000,http://gpu2:8000; text-embedding-* http://cpu1:8000,http://cpu2:8000" \
+MODEL_ROUTES_STRICT=true ./ferrum
+```
+</details>
+
+<details>
+<summary><b>4. Give every team its own key and quota</b></summary>
 
 Ollama and most model servers have no authentication. Put Ferrum in front: each team or service gets a named key and
-a quota, you see who uses what in Grafana, and you can revoke a key without a restart.
+a quota, you see who uses how many tokens in Grafana, and you can revoke a key without a restart.
 ```text
 # /etc/ferrum/keys
 web-app      sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08   rpm=600
@@ -118,7 +136,7 @@ prometheus   sha256:fd61a03af4f77d870fc21e05e7e80678095c92d808cfb3b5c279ee04c74a
 </details>
 
 <details>
-<summary><b>4. Run it as a highly available cluster</b></summary>
+<summary><b>5. Run it as a highly available cluster</b></summary>
 
 Three or more replicas behind a load balancer, limits shared through Redis, rolling updates without dropped requests.
 ```bash
@@ -126,16 +144,17 @@ kubectl apply -k deploy/kubernetes
 # or
 helm install ferrum deploy/helm/ferrum --set keys.existingSecret=ferrum-keys
 ```
+Add `OTEL_EXPORTER_OTLP_ENDPOINT` and every request becomes a trace from the load balancer to the model server.
 See [Clustering](docs/CLUSTERING.md).
 </details>
 
 <details>
-<summary><b>5. A hardened static server</b></summary>
+<summary><b>6. A hardened static server with automatic HTTPS</b></summary>
 
-No AI at all? Ferrum is still a fast static and SPA server with gzip, brotli and zstd, precompressed files, HTTPS and
-strict security headers.
+No AI at all? Ferrum is still a fast static and SPA server with gzip, brotli and zstd, precompressed files, strict
+security headers, and certificates from Let's Encrypt renewed on their own.
 ```bash
-PUBLIC_DIR=./dist TLS_CERT_FILE=cert.pem TLS_KEY_FILE=key.pem ./ferrum
+PUBLIC_DIR=./dist ACME_DOMAINS=www.example.com ACME_CONTACT=you@example.com BIND=0.0.0.0:443 ./ferrum
 ```
 </details>
 
@@ -163,7 +182,7 @@ Or with Docker:
 
 ```bash
 docker run -p 8080:8080 -e API_KEYS=$KEY -e UPSTREAM_URLS=http://host.docker.internal:11434 \
-  --add-host host.docker.internal:host-gateway ghcr.io/ghostland-dev/ferrum:0.3.0
+  --add-host host.docker.internal:host-gateway ghcr.io/ghostland-dev/ferrum:0.4.0
 ```
 
 Before deploying, `ferrum --check-config` validates your settings and warns about risky ones.
@@ -224,10 +243,14 @@ always listed in the [changelog](CHANGELOG.md).
 | ✅ Available | Prometheus histograms, per-backend and per-key metrics, JSON access logs, dashboard |
 | ✅ Available | Optional response cache, `--check-config`, `hash-key` |
 | ✅ Available | Docker image, static binaries, Kubernetes manifests, Helm chart, Prometheus alerts |
-| 🔨 Next up | OpenTelemetry traces |
-| 🔨 Next up | Token usage per key, read from backend responses |
-| 🗓️ Planned | Automatic certificates (ACME) |
-| 🗓️ Planned | Routing by model name to different backend pools |
+| ✅ Available | Routing by model name to different backend pools, strict mode, live reload of routes |
+| ✅ Available | Token usage per key, backend and route, read from backend responses |
+| ✅ Available | OpenTelemetry traces from the edge to the model server (OTLP/HTTP, W3C trace context) |
+| ✅ Available | Automatic certificates (ACME, TLS-ALPN-01) for a single instance |
+| 🔨 Next up | Token budgets per key (refuse a key once it has used N tokens in a period) |
+| 🔨 Next up | Token counts shared across the cluster through Redis |
+| 🗓️ Planned | OTLP over gRPC, and OpenTelemetry metrics |
+| 🗓️ Planned | DNS-01 challenge for wildcard certificates and clusters |
 
 Want to help with one of these? See [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -251,12 +274,15 @@ All of it is also on the [documentation website](https://ghostland-dev.github.io
 
 ```bash
 cargo test                                         # unit tests
-cargo build --release && ./scripts/smoke.sh        # about 60 end-to-end checks
+cargo build --release && ./scripts/smoke.sh        # about 75 end-to-end checks
+./scripts/acme-test.sh                             # automatic certificates against Pebble (Docker)
 ```
 
-The end-to-end suite starts two fake AI backends, Ferrum, and when available Redis. It checks authentication and roles,
-streaming, failover with a backend killed mid-test, health checks, quotas, live reload, CORS, the cache, metrics,
-JSON logs, graceful drain, HTTPS with HTTP/2, and limits shared between two instances.
+The end-to-end suite starts two fake AI backends, a fake OpenTelemetry collector, Ferrum, and when available Redis.
+It checks authentication and roles, streaming, failover with a backend killed mid-test, health checks, quotas, live
+reload, CORS, the cache, metrics, token usage, model routes, trace propagation and export, JSON logs, graceful drain,
+HTTPS with HTTP/2, and limits shared between two instances. The ACME test gets a real certificate from Pebble, the
+test server from Let's Encrypt.
 
 ## Project layout
 

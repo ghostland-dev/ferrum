@@ -3,7 +3,7 @@
 ## Overview
 
 Ferrum is one process built on `tokio`, `hyper` and `axum`. It listens on one port (HTTP, or HTTPS with HTTP/2 when a
-certificate is configured) and routes each request to one of four places: health probes, admin endpoints, the AI
+certificate file or automatic certificates are configured) and routes each request to one of four places: health probes, admin endpoints, the AI
 gateway or the static files.
 
 ```
@@ -12,12 +12,15 @@ gateway or the static files.
                        │ security headers, request id, access log, latency histogram      │
                        │   ├─ /healthz /readyz /_ferrum                         (public)   │
                        │   ├─ /metrics /_ferrum/stats ─► admin auth                         │
-                       │   ├─ /v1/*  ─► CORS ─► timeout ─► key auth ─► quota ─► IP limit    │──► backend A
-                       │   │          ─► cache ─► backend selection ─► streaming proxy    │──► backend B
+                       │   ├─ /v1/*  ─► CORS ─► timeout ─► key auth ─► quota ─► IP limit    │──► route "default"
+                       │   │          ─► model route ─► cache ─► backend selection      │──► route "llama3*"
+                       │   │          ─► streaming proxy ─► token usage                  │──► ...
                        │   └─ everything else ─► static files + SPA fallback               │
                        └──────────────────────────────────────────────────────────────────┘
-                              ▲ keys file, backend file, TLS certificate (reloaded live)
+                              ▲ keys, backends, model routes, TLS certificate (reloaded live)
                               ▼ Redis (optional): shared rate limits and quotas
+                              ▼ OTLP collector (optional): traces
+                              ▲ ACME server (optional): certificates
 ```
 
 Authentication runs before rate limiting, so requests without a valid key never consume the limits of real users.
@@ -27,11 +30,13 @@ They are counted separately in `ferrum_unauthorized_total`.
 
 | File | Responsibility |
 |---|---|
-| `src/main.rs` | Command line, start-up, live reload (file watching and `SIGHUP`), HTTPS, graceful drain and shutdown |
+| `src/main.rs` | Command line, start-up, live reload (file watching and `SIGHUP`), HTTPS and automatic certificates, graceful drain and shutdown |
 | `src/config.rs` | Reads and validates every environment variable, collecting all errors at once |
 | `src/app.rs` | Shared state, middlewares (request id, access log, auth, limits, security headers), admin endpoints, router |
-| `src/proxy.rs` | `/v1/*`: cache lookup, backend selection, failover, streaming with per-backend tracking |
-| `src/backends.rs` | Backend pool, round-robin and least-connections, passive pausing, active health checks, live list reload |
+| `src/proxy.rs` | `/v1/*`: model route choice, cache lookup, backend selection, failover, streaming with per-backend tracking, upstream spans |
+| `src/backends.rs` | Backend pool and model routes, round-robin and least-connections, passive pausing, active health checks, live reload |
+| `src/usage.rs` | Reads token usage from the end of backend responses (OpenAI, Ollama and Anthropic formats) |
+| `src/telemetry.rs` | Log output, OpenTelemetry tracer, W3C trace context in and out |
 | `src/keys.rs` | Key parsing, hashing, constant-time verification, roles, per-key quotas, counters kept across reloads |
 | `src/limits.rs` | Per-IP and per-key limits, local token buckets or shared Redis windows, fail-open or fail-closed |
 | `src/cache.rs` | Optional response cache, scoped per key, with expiry and eviction |
@@ -45,15 +50,20 @@ They are counted separately in `ferrum_unauthorized_total`.
 3. **Per-key quota** (if the key has `rpm`), then **per-IP rate limit**. Local token buckets, or one atomic Redis `INCR` each
    when `REDIS_URL` is set.
 4. **Body** read into memory (up to `MAX_BODY_BYTES`), which makes the request replayable.
-5. **Cache**: with `CACHE_TTL_SECS`, a hit is answered immediately.
-6. **Backend order**: available backends first, then paused ones as a last resort. Within each group, round-robin
-   rotation, or fewest requests in progress with `least_conn`.
-7. **Forwarding** with a header allow-list (`Content-Type`, `Accept`, `x-request-id`). The client's credentials are never forwarded.
-8. **Failover**: a connection error, or a 502, 503 or 504, pauses the backend for `BACKEND_COOLDOWN_SECS` and the next one is
+5. **Model route**: when routes are configured, the top-level `model` field of a JSON body picks the backend pool: exact
+   name, then longest prefix, then the default pool. In strict mode an unknown model is answered `404`.
+6. **Cache**: with `CACHE_TTL_SECS`, a hit is answered immediately.
+7. **Backend order** inside the chosen pool: available backends first, then paused ones as a last resort. Within each
+   group, round-robin rotation, or fewest requests in progress with `least_conn`.
+8. **Forwarding** with a header allow-list (`Content-Type`, `Accept`, `x-request-id`, and `traceparent` when tracing).
+   The client's credentials are never forwarded.
+9. **Failover**: a connection error, or a 502, 503 or 504, pauses the backend for `BACKEND_COOLDOWN_SECS` and the next one is
    tried. The last candidate's answer is returned as is.
-9. **Streaming**: as soon as headers arrive, the body is relayed chunk by chunk with `x-accel-buffering: no`. A wrapper around the
+10. **Streaming**: as soon as headers arrive, the body is relayed chunk by chunk with `x-accel-buffering: no`. A wrapper around the
    stream keeps `ferrum_active_streams` and the backend's active count accurate until the last byte or the client's disconnect,
-   records the full response time, and fills the cache when the answer is cacheable.
+   records the full response time, and fills the cache when the answer is cacheable. It also keeps the last 16 KiB of a
+   successful response; when the stream ends, the token usage found there is added to the key, backend and route, and to
+   the upstream span, which closes at that moment.
 
 ## Backend health
 
@@ -66,19 +76,26 @@ Two mechanisms work together:
 A paused backend is still tried after all available ones, so a wrong health check path can slow things down but never
 blocks traffic completely.
 
+Health is tracked per backend, not per route: a server listed in two routes is probed once, and a failure seen through
+one route pauses it for the other too.
+
 ## Live reload
 
-A background task watches the keys file, the backend file and the TLS certificate (modification time, every
+A background task watches the keys file, the backend file, the routes file and the TLS certificate (modification time, every
 `RELOAD_INTERVAL_SECS`) and also reacts to `SIGHUP`. Each file is parsed and validated completely, then swapped in with a single
 atomic pointer store (`arc-swap`). Requests in progress keep the version they started with. A file with an error is refused and
-the previous version stays active.
+the previous version stays active. When backends or routes change, backends whose URL is unchanged keep their health,
+active requests and counters, so a reload never resets the dashboard or confuses `least_conn`.
+
+Automatic certificates are renewed by a separate task that comes with the ACME client. Certificates are requested when
+they are missing or close to expiry, stored in `ACME_CACHE_DIR`, and swapped in for new connections without a restart.
 
 ## Design choices
 
 * **Lock-free hot path**: counters, histograms, backend state and the current key and backend lists are atomics or
   `arc-swap` pointers. The only mutex guards the optional cache.
 * **Few dependencies, no OpenSSL**: TLS uses rustls with the aws-lc-rs provider (post-quantum key exchange preferred).
-  Metrics and JSON are formatted by hand.
+  Metrics and JSON output are formatted by hand; `serde_json` is only used to read the `model` field.
 * **Keys are never kept in clear**: only SHA-256 digests are held in memory, and the keys file can hold digests only.
   Logs and metrics use key names.
 * **Secure defaults**: no key means no access (unless `ALLOW_ANONYMOUS=true`), strict CSP, HSTS, `X-Frame-Options: DENY`,
@@ -86,6 +103,8 @@ the previous version stays active.
 * **Dependency-free dashboard**: HTML, JS and SVG embedded with `include_str!`, script in a separate file so the CSP needs no
   `unsafe-inline` for scripts, DOM built with `textContent` only.
 * **Built-in `--healthcheck`**: allows distroless images with no shell and no curl.
+* **Tracing costs nothing when off**: without an OTLP endpoint no span is created at all. When on, spans are batched and
+  exported by a background thread, never on the request path.
 
 ## Limits
 
@@ -93,3 +112,5 @@ the previous version stays active.
 * The cache lives in each instance's memory.
 * `/v1/*` request bodies are held in memory, so very large uploads are not a good fit.
 * Ferrum forwards requests as they are; it doesn't translate between provider APIs.
+* Token counts come from the backends. Ferrum doesn't tokenize, so a backend that doesn't report usage isn't counted.
+* Automatic certificates use the TLS-ALPN-01 challenge only: port 443 must reach Ferrum, and wildcards aren't possible.

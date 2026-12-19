@@ -16,10 +16,10 @@ Each [release](https://github.com/ghostland-dev/ferrum/releases) has Linux binar
 linked with musl so they run on any distribution, plus a `SHA256SUMS` file.
 
 ```bash
-curl -LO https://github.com/ghostland-dev/ferrum/releases/download/v0.3.0/ferrum-0.3.0-x86_64-linux.tar.gz
-curl -LO https://github.com/ghostland-dev/ferrum/releases/download/v0.3.0/SHA256SUMS
+curl -LO https://github.com/ghostland-dev/ferrum/releases/download/v0.4.0/ferrum-0.4.0-x86_64-linux.tar.gz
+curl -LO https://github.com/ghostland-dev/ferrum/releases/download/v0.4.0/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing
-tar xzf ferrum-0.3.0-x86_64-linux.tar.gz
+tar xzf ferrum-0.4.0-x86_64-linux.tar.gz
 ./ferrum --version
 ```
 
@@ -31,7 +31,7 @@ docker run -d --name ferrum -p 8080:8080 \
   -e UPSTREAM_URLS=http://host.docker.internal:11434 \
   --add-host host.docker.internal:host-gateway \
   --read-only --cap-drop ALL \
-  ghcr.io/ghostland-dev/ferrum:0.3.0
+  ghcr.io/ghostland-dev/ferrum:0.4.0
 ```
 
 The image is built on distroless (no shell, no package manager), runs as a non-root user, logs in JSON and has a
@@ -104,7 +104,25 @@ See [`values.yaml`](../deploy/helm/ferrum/values.yaml) for every option, includi
 
 ## HTTPS
 
-### Directly in Ferrum
+### Automatic certificates in Ferrum
+
+For a single server with a public name, Ferrum can get and renew its own certificates from Let's Encrypt:
+
+```bash
+ACME_DOMAINS=ai.example.com ACME_CONTACT=ops@example.com ACME_CACHE_DIR=/var/lib/ferrum/acme \
+BIND=0.0.0.0:443 ferrum
+```
+
+1. Point the DNS record of each domain to the server and open port 443. Port 80 is not used.
+2. Start once with `ACME_DIRECTORY=letsencrypt-staging` and check the logs for `certificate issued for …`.
+3. Remove `ACME_DIRECTORY` and restart to get a trusted certificate. Staging and production files live side by side in the cache.
+
+Keep `ACME_CACHE_DIR` on persistent storage: in Docker, a volume (`-v ferrum-acme:/var/lib/ferrum/acme`); with the
+systemd unit, `StateDirectory=ferrum` gives you `/var/lib/ferrum`. Renewal happens in the background about 30 days
+before expiry, with no restart. Behind a cloud load balancer or an ingress that terminates TLS, this mode can't work:
+use the load balancer's certificates or cert-manager instead.
+
+### Your own certificate in Ferrum
 
 ```bash
 TLS_CERT_FILE=/etc/ferrum/fullchain.pem TLS_KEY_FILE=/etc/ferrum/privkey.pem BIND=0.0.0.0:443 ferrum
@@ -141,7 +159,9 @@ network policy). Configure the health check on `/readyz` and raise the idle time
 ## Monitoring
 
 Scrape `/metrics` with an admin key and load the alert rules from
-[`deploy/prometheus/alerts.yml`](../deploy/prometheus/alerts.yml). Details in [Observability](OBSERVABILITY.md).
+[`deploy/prometheus/alerts.yml`](../deploy/prometheus/alerts.yml). For traces, set
+`OTEL_EXPORTER_OTLP_ENDPOINT` to your OpenTelemetry collector (for example `http://otel-collector.observability:4318`
+in Kubernetes). Details in [Observability](OBSERVABILITY.md).
 
 ## System tuning
 

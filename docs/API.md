@@ -52,15 +52,17 @@ LM Studio, SGLang and others.
 4. **Per-key quota**, if the key has one: `429` with `Retry-After: 60` and `x-ratelimit-scope: key`.
 5. **Per-IP rate limit**: `429` with `Retry-After: 1` and `x-ratelimit-scope: ip`.
 6. **Body** read into memory, up to `MAX_BODY_BYTES`, so it can be replayed on failover.
-7. **Cache** lookup when `CACHE_TTL_SECS` is set.
-8. **Backend selection and failover** (see [Architecture](ARCHITECTURE.md#life-of-an-ai-request)).
-9. **Streaming** of the response.
+7. **Model route** chosen from the `model` field of a JSON `POST` body when [model routes](CONFIGURATION.md#routing-by-model-name)
+   are set. In strict mode, an unknown model gets `404` here.
+8. **Cache** lookup when `CACHE_TTL_SECS` is set.
+9. **Backend selection and failover** inside the route (see [Architecture](ARCHITECTURE.md#life-of-an-ai-request)).
+10. **Streaming** of the response, and token counting at its end.
 
 ### What is forwarded
 
 | Direction | Forwarded | Never forwarded |
 |---|---|---|
-| Client to backend | method, path, query, body, `Content-Type`, `Accept`, `x-request-id`, `Authorization: Bearer $UPSTREAM_API_KEY` when set | the client's `Authorization` and `x-api-key`, cookies, `X-Forwarded-*`, every other header |
+| Client to backend | method, path, query, body, `Content-Type`, `Accept`, `x-request-id`, `Authorization: Bearer $UPSTREAM_API_KEY` when set, `traceparent` (Ferrum's own span) when tracing is on | the client's `Authorization` and `x-api-key`, cookies, `X-Forwarded-*`, every other header |
 | Backend to client | status code, body (streamed), `Content-Type`, `Cache-Control` | every other header |
 
 Ferrum adds `x-accel-buffering: no` so nginx and similar proxies don't buffer the response, and
@@ -73,6 +75,7 @@ Ferrum adds `x-accel-buffering: no` so nginx and similar proxies don't buffer th
 | any | the backend's own answer, passed through | backend body |
 | `401` | missing or unknown key | `unauthorized` |
 | `403` | key with the wrong role | `forbidden: …` |
+| `404` | `MODEL_ROUTES_STRICT=true` and no route matches the requested model | OpenAI-style JSON error, code `model_not_found` |
 | `408` | no response headers within `REQUEST_TIMEOUT_SECS` | empty |
 | `413` | body larger than `MAX_BODY_BYTES` | `payload too large` or `length limit exceeded` |
 | `429` | per-key quota or per-IP limit (see `x-ratelimit-scope`) | `rate limited…` |
@@ -90,6 +93,14 @@ never compressed and never cached, so each token is flushed immediately. Failove
 starts. If a backend dies in the middle of a stream, the client's connection ends and the request is not replayed,
 because the client already received part of the answer. Ferrum never cuts a stream on its own; only
 `UPSTREAM_READ_TIMEOUT_SECS` of silence from the backend ends it.
+
+### Unknown model in strict mode
+
+```json
+{"error":{"message":"model \"gpt-x\" is not served here","type":"invalid_request_error","code":"model_not_found"}}
+```
+
+The format matches what OpenAI SDKs expect, so they raise a "not found" error with that message.
 
 ### Example
 
@@ -127,7 +138,7 @@ The same data as JSON, sent with `Cache-Control: no-store`:
 
 ```json
 {
-  "version": "0.3.0",
+  "version": "0.4.0",
   "instance": "a1b2c3",
   "uptime_secs": 3600,
   "draining": false,
@@ -142,18 +153,29 @@ The same data as JSON, sent with `Cache-Control: no-store`:
   "cache_hits": 40,
   "cache_misses": 61,
   "shared_limits": true,
+  "tracing": true,
+  "prompt_tokens": 182340,
+  "completion_tokens": 51022,
   "backends": [
-    { "url": "http://gpu1:8000", "up": false, "active": 0, "requests": 410, "errors": 3, "ttfb_p50": 0.25, "ttfb_p95": 1 },
-    { "url": "http://gpu2:8000", "up": true, "active": 5, "requests": 470, "errors": 0, "ttfb_p50": 0.25, "ttfb_p95": 0.5 }
+    { "url": "http://gpu1:8000", "up": false, "active": 0, "requests": 410, "errors": 3, "ttfb_p50": 0.25, "ttfb_p95": 1,
+      "prompt_tokens": 90120, "completion_tokens": 24800 },
+    { "url": "http://gpu2:8000", "up": true, "active": 5, "requests": 470, "errors": 0, "ttfb_p50": 0.25, "ttfb_p95": 0.5,
+      "prompt_tokens": 92220, "completion_tokens": 26222 }
+  ],
+  "routes": [
+    { "name": "default", "requests": 880, "prompt_tokens": 182340, "completion_tokens": 51022,
+      "backends": ["http://gpu1:8000", "http://gpu2:8000"] }
   ],
   "keys": [
-    { "name": "alice", "requests": 300, "rate_limited": 2 }
+    { "name": "alice", "requests": 300, "rate_limited": 2, "prompt_tokens": 61200, "completion_tokens": 17400 }
   ]
 }
 ```
 
 `ttfb_p50` and `ttfb_p95` are seconds until the backend's response headers, rounded up to the histogram bucket.
-They are `null` before the first request.
+They are `null` before the first request. `routes` always contains `default` (the `UPSTREAM_URLS` pool) first, then one
+entry per model route. Token counts are those reported by the backends (see
+[Token usage](OBSERVABILITY.md#token-usage)); the top-level totals are the sum over routes.
 
 ## `/_ferrum`
 
