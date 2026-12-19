@@ -10,6 +10,9 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
+    ignore:
+      # The MSRV job pins dtolnay/rust-toolchain@1.88 on purpose: it is a Rust version, not an action version.
+      - dependency-name: dtolnay/rust-toolchain
     commit-message: { prefix: "ci(deps)" }
   - package-ecosystem: docker
     directory: /
