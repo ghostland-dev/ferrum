@@ -5,6 +5,52 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
+The four items of the status board: token budgets per key, token counts shared across the cluster, OTLP over gRPC
+with OpenTelemetry metrics, and the DNS-01 challenge. No breaking change: everything new is off until you configure it.
+
+### Added
+
+- **Token budgets per key.** `tokens=N/period` in the keys file, or `KEY_TOKEN_BUDGET` as the default for user keys
+  (`tokens=none` opts a key out). Periods are `hour`, `day`, `week` (from Monday) and `month` (calendar), in UTC;
+  amounts accept `k` and `m`, as in `2m/month`. A key that has used its budget gets `429` with
+  `x-ratelimit-scope: tokens`, a `Retry-After` until the window ends and an OpenAI-style JSON error with code
+  `token_budget_exceeded`. Answers for keys with a budget carry `x-ratelimit-limit-tokens`,
+  `x-ratelimit-remaining-tokens` and `x-ratelimit-reset-tokens`. New metric
+  `ferrum_key_token_budget_exceeded_total`, new `budget_exceeded` field per key in `/_ferrum/stats`.
+- **Cluster-wide token counts.** With `REDIS_URL`, each response's tokens are added in Redis to the key's budget
+  window and to its totals, so budgets hold across the cluster. Redis down: local counts, or `503` with
+  `REDIS_FAIL_OPEN=false`.
+- **`/_ferrum/usage`** (admin keys): prompt and completion tokens per key and the state of each budget, for the whole
+  cluster with Redis. The dashboard shows each key's budget.
+- **OTLP over gRPC.** `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` (or the per-signal variables) exports over gRPC, with TLS and
+  the system roots for `https://` endpoints.
+- **OpenTelemetry metrics.** `OTEL_METRICS_EXPORTER=otlp` pushes every metric of `/metrics` plus an
+  `http.server.request.duration` histogram, with `service.instance.id` on each, every `OTEL_METRIC_EXPORT_INTERVAL`.
+  `OTEL_TRACES_EXPORTER=none` keeps metrics without traces.
+- **DNS-01 challenge.** `ACME_CHALLENGE=dns-01` with `ACME_DNS_PROVIDER=cloudflare` (`CLOUDFLARE_API_TOKEN`) or
+  `exec` (`ACME_DNS_HOOK`, called as `set|unset NAME VALUE`). Wildcard names such as `*.example.com` are accepted with
+  it, and the server doesn't have to be reachable from the internet. `ACME_DNS_WAIT_SECS` sets the pause before
+  validation. Issuance errors are retried with a backoff from 60 s to 1 h.
+- **Certificates shared by a cluster.** `ACME_STORE=redis` keeps the ACME account and certificate in Redis: one
+  instance takes a lock and orders, every instance serves the same certificate and picks up renewals within an hour.
+- `scripts/otel-test.sh` tests export against the real OpenTelemetry Collector; `scripts/acme-test.sh` now covers
+  DNS-01 with a hook, a wildcard, the Cloudflare API (through `scripts/fake_cloudflare.py`) and the Redis store with
+  three instances. The smoke test covers budgets, alone and shared through Redis.
+
+### Changed
+
+- `--healthcheck` connects to the base name when the first `ACME_DOMAINS` entry is a wildcard.
+- `--check-config` shows the token budget, the challenge and store of automatic certificates, and the protocol of
+  each OpenTelemetry signal. It refuses `http/json`, wildcards without DNS-01, and `ACME_STORE=redis` without DNS-01
+  or `REDIS_URL`.
+
+### Security
+
+- With `ACME_STORE=redis`, certificate and account private keys are stored in Redis unencrypted. Use a private Redis
+  with authentication and TLS. See the security model.
+
 ## [0.4.0] - 2026-12-19
 
 The four features announced on the project status board: routing by model name, token usage per key, OpenTelemetry
@@ -119,7 +165,8 @@ This release makes Ferrum ready to run as a cluster in production. Read **Breaki
 - Static file server with SPA fallback and compression.
 - Streaming AI reverse proxy, Bearer authentication, per-IP rate limiting, security headers.
 
-[Unreleased]: https://github.com/ghostland-dev/ferrum/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/ghostland-dev/ferrum/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/ghostland-dev/ferrum/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ghostland-dev/ferrum/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ghostland-dev/ferrum/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ghostland-dev/ferrum/compare/v0.1.0...v0.2.0
