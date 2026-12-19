@@ -12,7 +12,7 @@ license = "MIT"
 readme = "README.md"
 
 [dependencies]
-axum = { version = "0.7", default-features = false, features = ["http1", "http2", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "process"] }
 tower = { version = "0.4", features = ["limit", "load-shed", "timeout"] }
 tower-http = { version = "0.5", features = ["compression-full", "fs", "trace", "timeout", "limit", "cors"] }
