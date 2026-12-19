@@ -1,10 +1,18 @@
+# Ferrum + Ollama. Only Ferrum publishes a port; Ollama is reachable only through it.
+#   export API_KEYS=$(openssl rand -hex 32)
+#   docker compose up -d --build
+# Add `--profile cluster` to start Redis and share rate limits between several Ferrum replicas.
 services:
   ferrum:
     build: .
     ports: ["8080:8080"]
     environment:
       API_KEYS: ${API_KEYS:?set API_KEYS (openssl rand -hex 32)}
+      ADMIN_KEYS: ${ADMIN_KEYS:-}
       UPSTREAM_URLS: http://ollama:11434
+      HEALTH_CHECK_INTERVAL_SECS: "10"
+      REDIS_URL: ${REDIS_URL:-}
+      DRAIN_SECS: "5"
     volumes: ["./public:/public:ro"]
     depends_on: [ollama]
     read_only: true
@@ -14,7 +22,14 @@ services:
 
   ollama:
     image: ollama/ollama
-    volumes: ["ollama:/root/.ollama"]   # no published port: reachable only through Ferrum
+    volumes: ["ollama:/root/.ollama"]
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    profiles: [cluster]
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    read_only: true
     restart: unless-stopped
 
 volumes:

@@ -1,0 +1,15 @@
+# Image used by the release workflow: packages the static binaries it has already built
+# (dist/ferrum-amd64, dist/ferrum-arm64), so multi-arch images need no emulated compilation.
+FROM gcr.io/distroless/static-debian13:nonroot
+ARG TARGETARCH
+LABEL org.opencontainers.image.title="Ferrum" \
+      org.opencontainers.image.description="Rust web server with a built-in AI inference gateway" \
+      org.opencontainers.image.source="https://github.com/ghostland-dev/ferrum" \
+      org.opencontainers.image.licenses="MIT"
+COPY --chmod=755 dist/ferrum-${TARGETARCH} /ferrum
+COPY public /public
+ENV BIND=0.0.0.0:8080 PUBLIC_DIR=/public LOG_FORMAT=json
+EXPOSE 8080
+USER nonroot
+HEALTHCHECK --interval=15s --timeout=3s --retries=3 CMD ["/ferrum", "--healthcheck"]
+ENTRYPOINT ["/ferrum"]
