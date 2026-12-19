@@ -52,10 +52,10 @@
   const term = $("#term");
   const script = [
     ["c", "# two GPU backends, one of them is down\n"],
-    ["p", "$ "], ["t", "UPSTREAM_URLS=http://gpu1:8000,http://gpu2:8000 API_KEYS=k1 ./ferrum\n", 18],
-    ["g", "INFO Ferrum 0.2.0 listening on http://0.0.0.0:8080 · 2 backend(s)\n\n"],
-    ["p", "$ "], ["t", 'curl -N localhost:8080/v1/chat/completions -H "Authorization: Bearer k1" \\\n    -d \'{"model":"llama3","stream":true,"messages":[...]}\'\n', 14],
-    ["c", "WARN backend http://gpu1:8000 unreachable, failing over\n"],
+    ["p", "$ "], ["t", "UPSTREAM_URLS=http://gpu1:8000,http://gpu2:8000 API_KEYS=$KEY ./ferrum\n", 18],
+    ["g", "INFO Ferrum 0.3.0 listening on http://0.0.0.0:8080 with 2 backend(s), 1 key(s)\n\n"],
+    ["p", "$ "], ["t", 'curl -N localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" \\\n    -d \'{"model":"llama3","stream":true,"messages":[...]}\'\n', 14],
+    ["c", "WARN backend http://gpu1:8000 unreachable: connection refused\n"],
     ["", 'data: {"delta":"Rust"}\n', 0, 260], ["", 'data: {"delta":" is"}\n', 0, 160], ["", 'data: {"delta":" memory"}\n', 0, 160],
     ["", 'data: {"delta":"-safe"}\n', 0, 160], ["", 'data: {"delta":" and"}\n', 0, 160], ["", 'data: {"delta":" fast."}\n', 0, 160],
     ["", "data: [DONE]\n", 0, 200],
@@ -89,25 +89,25 @@
       flow: ["Browser", "Ferrum", "Ollama"],
       code: "export API_KEYS=$(openssl rand -hex 32)\ndocker compose up -d --build\ndocker compose exec ollama ollama pull llama3" },
     { label: "GPU pool", title: "One endpoint for a pool of GPU servers",
-      text: "Spread load across several vLLM nodes. When one restarts or runs out of memory, traffic moves to the others and clients never see an error.",
-      points: ["Round-robin across healthy nodes", "Failing nodes paused for BACKEND_COOLDOWN_SECS", "ferrum_backend_up for alerting"],
+      text: "Spread requests over several vLLM nodes by current load. When one restarts or runs out of memory, traffic moves to the others and comes back when its health check passes.",
+      points: ["Least-connections suits requests of very different lengths", "Active health checks, no user request wasted", "Time to first token per backend in Prometheus"],
       flow: ["Apps", "Ferrum", "vLLM ×3"],
-      code: "UPSTREAM_URLS=http://gpu1:8000,http://gpu2:8000,http://gpu3:8000 \\\nAPI_KEYS=team-a,team-b,ci \\\nBACKEND_COOLDOWN_SECS=15 ./ferrum" },
-    { label: "Team gateway", title: "Share a local model with your team, safely",
-      text: "Ollama has no authentication of its own. Put Ferrum in front: each person or tool gets a key, abusive clients get 429, and /metrics feeds Grafana.",
-      points: ["One key per team, tool or CI job", "Per-IP rate limiting", "401 and 429 counted separately"],
-      flow: ["Team", "Ferrum", "Ollama"],
-      code: "UPSTREAM_URLS=http://127.0.0.1:11434 \\\nAPI_KEYS=alice-key,bob-key,ci-key \\\nRATE_LIMIT_RPS=5 ./ferrum" },
-    { label: "Static site", title: "Just a hardened static server",
-      text: "No AI at all? Ferrum is still a small, fast static and SPA server with strict security headers on every response.",
-      points: ["gzip, brotli and zstd, plus precompressed .gz/.br files", "CSP, HSTS, X-Frame-Options, nosniff by default", "Graceful shutdown on SIGTERM"],
+      code: "UPSTREAM_URLS=http://gpu1:8000,http://gpu2:8000,http://gpu3:8000 \\\nLB_STRATEGY=least_conn \\\nHEALTH_CHECK_INTERVAL_SECS=5 HEALTH_CHECK_PATH=/health \\\nAPI_KEYS_FILE=/etc/ferrum/keys ./ferrum" },
+    { label: "Team gateway", title: "Give every team its own key and quota",
+      text: "Most model servers have no authentication. Put Ferrum in front: each team or service gets a named key and a quota, Grafana shows who uses what, and you revoke a key without a restart.",
+      points: ["Keys stored as SHA-256 hashes", "Quotas per key, shared across instances with Redis", "Admin keys for monitoring, unable to call the models"],
+      flow: ["Teams", "Ferrum", "Models"],
+      code: "# /etc/ferrum/keys  (ferrum hash-key prints the sha256)\nweb-app     sha256:9f86d081884c7d65...   rpm=600\ndata-team   sha256:60303ae22b998861...   rpm=120\nprometheus  sha256:fd61a03af4f77d87...   role=admin" },
+    { label: "Cluster", title: "Run it as a highly available cluster",
+      text: "Three or more replicas behind a load balancer, limits shared through Redis, keys and backends mounted from a Secret and a ConfigMap and reloaded live, rolling updates without dropped requests.",
+      points: ["/readyz turns 503 while draining", "PodDisruptionBudget and autoscaler included", "Helm chart with optional ServiceMonitor"],
+      flow: ["Ingress", "Ferrum ×3", "vLLM"],
+      code: "kubectl apply -k deploy/kubernetes\n# or\nhelm install ferrum deploy/helm/ferrum \\\n  --set keys.existingSecret=ferrum-keys \\\n  --set autoscaling.enabled=true" },
+    { label: "Static site", title: "A hardened static server",
+      text: "No AI at all? Ferrum is still a fast static and SPA server with HTTPS and strict security headers on every response.",
+      points: ["gzip, brotli and zstd, plus precompressed .gz and .br files", "CSP, HSTS, X-Frame-Options, nosniff by default", "HTTP/2 and certificate reload"],
       flow: ["Browser", "Ferrum", "./dist"],
-      code: "PUBLIC_DIR=./dist ./ferrum" },
-    { label: "Kubernetes", title: "A sidecar in Kubernetes",
-      text: "Liveness and readiness map to /healthz and /readyz, the image is distroless and non-root, and a read-only root filesystem works.",
-      points: ["/readyz is 200 once a backend answers", "TRUST_PROXY behind your ingress", "Keys from a Secret"],
-      flow: ["Ingress", "Ferrum", "vLLM svc"],
-      code: "livenessProbe:  { httpGet: { path: /healthz, port: 8080 } }\nreadinessProbe: { httpGet: { path: /readyz,  port: 8080 } }\nsecurityContext:\n  readOnlyRootFilesystem: true\n  runAsNonRoot: true" },
+      code: "PUBLIC_DIR=./dist \\\nTLS_CERT_FILE=/etc/ferrum/fullchain.pem \\\nTLS_KEY_FILE=/etc/ferrum/privkey.pem \\\nBIND=0.0.0.0:443 ./ferrum" },
   ];
   tabs($("#uc-tabs"), useCases, (u) => {
     const flow = h("div", { class: "flow" });
@@ -158,9 +158,9 @@
       b.el.classList.toggle("down", !b.up);
       b.el.classList.toggle("paused", b.up && p);
       let s;
-      if (!b.up) s = p ? `down · paused ${Math.ceil((b.downUntil - t) / 1000)}s` : "down · not detected yet";
-      else if (p) s = `up · paused ${Math.ceil((b.downUntil - t) / 1000)}s`;
-      else s = `up · ${b.streams.size} stream${b.streams.size === 1 ? "" : "s"}`;
+      if (!b.up) s = p ? `down, paused ${Math.ceil((b.downUntil - t) / 1000)}s` : "down, not detected yet";
+      else if (p) s = `up, paused ${Math.ceil((b.downUntil - t) / 1000)}s`;
+      else s = `up, ${b.streams.size} stream${b.streams.size === 1 ? "" : "s"}`;
       $(".bs", b.el).textContent = s;
       $(".bar i", b.el).style.width = p ? `${((b.downUntil - t) / sim.cooldown) * 100}%` : "0";
     }
@@ -267,61 +267,83 @@
 
   /* ───────── configuration generator ───────── */
   const form = $("#cfg");
-  const DEF = { BIND: "0.0.0.0:8080", PUBLIC_DIR: "public", RATE_LIMIT_RPS: "20", BACKEND_COOLDOWN_SECS: "10", MAX_CONCURRENCY: "1024", MAX_BODY_BYTES: "10485760", RUST_LOG: "info", TRUST_PROXY: "false" };
+  const DEF = { BIND: "0.0.0.0:8080", PUBLIC_DIR: "public", RATE_LIMIT_RPS: "20", BACKEND_COOLDOWN_SECS: "10", MAX_CONCURRENCY: "1024", MAX_BODY_BYTES: "10485760", RUST_LOG: "info", TRUST_PROXY: "false",
+    LB_STRATEGY: "round_robin", HEALTH_CHECK_INTERVAL_SECS: "0", HEALTH_CHECK_PATH: "/", KEY_RATE_LIMIT_RPM: "0", DRAIN_SECS: "0", LOG_FORMAT: "text" };
+  const SECRET = ["API_KEYS", "ADMIN_KEYS", "UPSTREAM_API_KEY", "REDIS_URL"];
   const lines = (s) => s.split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
+  const num = (f, k, min, d) => String(Math.max(min, Number.isFinite(+f.get(k)) && f.get(k) !== "" ? Math.floor(+f.get(k)) : d));
   function readCfg() {
     const f = new FormData(form);
-    const v = {
+    const t = (k) => (f.get(k) || "").trim();
+    return {
       UPSTREAM_URLS: lines(f.get("UPSTREAM_URLS")).join(","),
       API_KEYS: lines(f.get("API_KEYS")).join(","),
-      BIND: f.get("BIND").trim() || DEF.BIND,
-      PUBLIC_DIR: f.get("PUBLIC_DIR").trim() || DEF.PUBLIC_DIR,
-      RATE_LIMIT_RPS: String(Math.max(1, +f.get("RATE_LIMIT_RPS") || 20)),
-      BACKEND_COOLDOWN_SECS: String(Math.max(1, +f.get("BACKEND_COOLDOWN_SECS") || 10)),
-      MAX_CONCURRENCY: String(Math.max(1, +f.get("MAX_CONCURRENCY") || 1024)),
+      ADMIN_KEYS: lines(t("ADMIN_KEYS")).join(","),
+      BIND: t("BIND") || DEF.BIND,
+      PUBLIC_DIR: t("PUBLIC_DIR") || DEF.PUBLIC_DIR,
+      LB_STRATEGY: f.get("LB_STRATEGY"),
+      HEALTH_CHECK_INTERVAL_SECS: num(f, "HEALTH_CHECK_INTERVAL_SECS", 0, 0),
+      HEALTH_CHECK_PATH: t("HEALTH_CHECK_PATH") || "/",
+      RATE_LIMIT_RPS: num(f, "RATE_LIMIT_RPS", 1, 20),
+      KEY_RATE_LIMIT_RPM: num(f, "KEY_RATE_LIMIT_RPM", 0, 0),
+      REDIS_URL: t("REDIS_URL"),
+      TLS_CERT_FILE: t("TLS_CERT_FILE"),
+      TLS_KEY_FILE: t("TLS_KEY_FILE"),
+      BACKEND_COOLDOWN_SECS: num(f, "BACKEND_COOLDOWN_SECS", 1, 10),
+      MAX_CONCURRENCY: num(f, "MAX_CONCURRENCY", 1, 1024),
       MAX_BODY_BYTES: String(Math.max(1, +f.get("MAX_BODY_MIB") || 10) * 1048576),
-      UPSTREAM_API_KEY: f.get("UPSTREAM_API_KEY").trim(),
+      UPSTREAM_API_KEY: t("UPSTREAM_API_KEY"),
       TRUST_PROXY: f.get("TRUST_PROXY") ? "true" : "false",
+      DRAIN_SECS: num(f, "DRAIN_SECS", 0, 0),
+      LOG_FORMAT: f.get("LOG_FORMAT"),
       RUST_LOG: f.get("RUST_LOG"),
     };
-    return v;
   }
-  const order = ["BIND", "PUBLIC_DIR", "UPSTREAM_URLS", "UPSTREAM_API_KEY", "API_KEYS", "RATE_LIMIT_RPS", "TRUST_PROXY", "MAX_CONCURRENCY", "MAX_BODY_BYTES", "BACKEND_COOLDOWN_SECS", "RUST_LOG"];
+  const order = ["BIND", "PUBLIC_DIR", "TLS_CERT_FILE", "TLS_KEY_FILE", "UPSTREAM_URLS", "UPSTREAM_API_KEY", "LB_STRATEGY", "BACKEND_COOLDOWN_SECS", "HEALTH_CHECK_INTERVAL_SECS", "HEALTH_CHECK_PATH",
+    "API_KEYS", "ADMIN_KEYS", "KEY_RATE_LIMIT_RPM", "RATE_LIMIT_RPS", "TRUST_PROXY", "REDIS_URL", "MAX_CONCURRENCY", "MAX_BODY_BYTES", "DRAIN_SECS", "LOG_FORMAT", "RUST_LOG"];
   const changed = (v, all = false) => order.filter((k) => v[k] !== "" && (all || k === "UPSTREAM_URLS" || k === "API_KEYS" || v[k] !== DEF[k]));
   const q = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
   const port = (v) => (v.BIND.split(":").pop() || "8080");
+  const secretKey = (k) => k.toLowerCase().replace(/_/g, "-");
   const targets = [
     { label: ".env", gen: (v) => ["# Ferrum configuration, see docs/CONFIGURATION.md", ...changed(v, true).map((k) => `${k}=${v[k]}`)].join("\n") },
-    { label: "Shell", gen: (v) => changed(v).map((k) => `${k}=${q(v[k])}`).join(" \\\n") + " \\\n./target/release/ferrum" },
+    { label: "Shell", gen: (v) => changed(v).map((k) => `${k}=${q(v[k])}`).join(" \\\n") + " \\\n./ferrum" },
     { label: "docker run", gen: (v) => {
       const env = changed(v).filter((k) => k !== "BIND" && k !== "PUBLIC_DIR").map((k) => `  -e ${k}=${q(v[k])} \\`);
-      return [`docker build -t ferrum .`, `docker run -d --name ferrum -p ${port(v)}:8080 \\`, ...env, `  -v "$PWD/${v.PUBLIC_DIR}:/public:ro" \\`, `  ferrum`].join("\n");
+      return [`docker run -d --name ferrum -p ${port(v)}:8080 \\`, ...env, `  -v "$PWD/${v.PUBLIC_DIR}:/public:ro" \\`, `  --read-only --cap-drop ALL \\`, `  ghcr.io/ghostland-dev/ferrum:0.3.0`].join("\n");
     } },
     { label: "Compose", gen: (v) => {
       const env = changed(v).filter((k) => k !== "BIND" && k !== "PUBLIC_DIR").map((k) => `      ${k}: "${v[k].replace(/"/g, '\\"')}"`);
-      return ["services:", "  ferrum:", "    build: .", `    ports: ["${port(v)}:8080"]`, "    environment:", ...env, `    volumes: ["./${v.PUBLIC_DIR}:/public:ro"]`, "    read_only: true", "    cap_drop: [ALL]", '    security_opt: ["no-new-privileges:true"]', "    restart: unless-stopped"].join("\n");
+      return ["services:", "  ferrum:", "    image: ghcr.io/ghostland-dev/ferrum:0.3.0", `    ports: ["${port(v)}:8080"]`, "    environment:", ...env, `    volumes: ["./${v.PUBLIC_DIR}:/public:ro"]`, "    read_only: true", "    cap_drop: [ALL]", '    security_opt: ["no-new-privileges:true"]', "    restart: unless-stopped"].join("\n");
     } },
-    { label: "systemd", gen: (v) => ["# /etc/ferrum/ferrum.env  (read by deploy/ferrum.service)", ...changed(v, true).filter((k) => k !== "PUBLIC_DIR").map((k) => `${k}=${v[k]}`), "", "# then:", "sudo systemctl enable --now ferrum"].join("\n") },
+    { label: "systemd", gen: (v) => ["# /etc/ferrum/ferrum.env  (read by deploy/ferrum.service)", ...changed(v, true).filter((k) => k !== "PUBLIC_DIR").map((k) => `${k}=${v[k]}`), "", "# then:", "sudo ferrum --check-config && sudo systemctl enable --now ferrum", "# after editing keys or backends:", "sudo systemctl reload ferrum"].join("\n") },
     { label: "Kubernetes", gen: (v) => {
-      const env = changed(v).filter((k) => !["API_KEYS", "UPSTREAM_API_KEY", "BIND", "PUBLIC_DIR"].includes(k)).map((k) => `  - { name: ${k}, value: "${v[k]}" }`);
-      const sec = [];
-      if (v.API_KEYS) sec.push("  - name: API_KEYS\n    valueFrom: { secretKeyRef: { name: ferrum, key: api-keys } }");
-      if (v.UPSTREAM_API_KEY) sec.push("  - name: UPSTREAM_API_KEY\n    valueFrom: { secretKeyRef: { name: ferrum, key: upstream-key } }");
-      const create = v.API_KEYS ? `# kubectl create secret generic ferrum --from-literal=api-keys='${v.API_KEYS}'${v.UPSTREAM_API_KEY ? " --from-literal=upstream-key='…'" : ""}\n` : "";
-      return `${create}env:\n${[...env, ...sec].join("\n")}\nlivenessProbe:  { httpGet: { path: /healthz, port: 8080 } }\nreadinessProbe: { httpGet: { path: /readyz,  port: 8080 } }`;
+      const env = changed(v).filter((k) => !SECRET.includes(k) && !["BIND", "PUBLIC_DIR", "TLS_CERT_FILE", "TLS_KEY_FILE"].includes(k)).map((k) => `  - { name: ${k}, value: "${v[k]}" }`);
+      const used = SECRET.filter((k) => v[k]);
+      const sec = used.map((k) => `  - name: ${k}\n    valueFrom: { secretKeyRef: { name: ferrum, key: ${secretKey(k)} } }`);
+      const create = used.length ? `# kubectl create secret generic ferrum ${used.map((k) => `--from-literal=${secretKey(k)}='…'`).join(" ")}\n` : "";
+      const tls = v.TLS_CERT_FILE ? "# For HTTPS in the pod, mount a TLS secret and set TLS_CERT_FILE / TLS_KEY_FILE to its paths.\n" : "";
+      return `${create}${tls}# Full manifests: deploy/kubernetes and deploy/helm/ferrum\nenv:\n${[...env, ...sec].join("\n")}\nlivenessProbe:  { httpGet: { path: /healthz, port: 8080 } }\nreadinessProbe: { httpGet: { path: /readyz,  port: 8080 }, periodSeconds: 3 }\nterminationGracePeriodSeconds: ${(+v.DRAIN_SECS || 0) + 35}`;
     } },
   ];
   let target = targets[0];
   function warnings(v) {
     const w = [];
     const keys = v.API_KEYS ? v.API_KEYS.split(",") : [];
+    const admin = v.ADMIN_KEYS ? v.ADMIN_KEYS.split(",") : [];
     const ups = v.UPSTREAM_URLS ? v.UPSTREAM_URLS.split(",") : [];
-    if (!ups.length) w.push("No backend: Ferrum refuses to start without at least one URL in UPSTREAM_URLS.");
+    if (!ups.length) w.push("No backend: add at least one URL.");
     else if (ups.some((u) => !/^https?:\/\//.test(u))) w.push("Each backend must start with http:// or https://.");
-    if (!keys.length) w.push("No API key: /v1/*, /metrics and /_ferrum/stats are open to anyone who can reach Ferrum.");
-    else if (keys.some((k) => k.length < 16)) w.push("Some keys are short. Use long random keys, e.g. openssl rand -hex 32.");
-    if (ups.length === 1) w.push("Only one backend: add a second one to get automatic failover.");
-    if (v.TRUST_PROXY === "true" && v.BIND.startsWith("0.0.0.0")) w.push("TRUST_PROXY is on while listening on every interface. Anyone who reaches Ferrum directly can forge X-Forwarded-For and dodge rate limiting. Bind to 127.0.0.1 or firewall the port.");
+    if (!keys.length) w.push("No API key: Ferrum is closed by default, so /v1/* will answer 401 to everyone.");
+    if ([...keys, ...admin].some((k) => k.length < 16)) w.push("Keys shorter than 16 characters are refused at start-up. Use openssl rand -hex 32.");
+    if (keys.some((k) => admin.includes(k))) w.push("The same key is used as user and admin key: Ferrum refuses this. Use one secret per key.");
+    if (keys.length && !admin.length) w.push("No admin key: every API key can read /metrics and the dashboard. Add an admin key for Prometheus.");
+    if (ups.length === 1) w.push("Only one backend: add a second one to get failover.");
+    if (ups.length > 1 && v.HEALTH_CHECK_INTERVAL_SECS === "0") w.push("Health checks are off: a backend that comes back is only retried after its cooldown. Consider 5 to 10 seconds.");
+    if (!!v.TLS_CERT_FILE !== !!v.TLS_KEY_FILE) w.push("TLS_CERT_FILE and TLS_KEY_FILE must be set together.");
+    if (v.TRUST_PROXY === "true" && v.BIND.startsWith("0.0.0.0")) w.push("TRUST_PROXY is on while listening on every interface. Anyone who reaches Ferrum directly can forge X-Forwarded-For. Bind to 127.0.0.1 or firewall the port.");
+    if (v.REDIS_URL && !/^(rediss?|unix):\/\//.test(v.REDIS_URL)) w.push("REDIS_URL must start with redis://, rediss:// or unix://.");
+    if (target.label === "Kubernetes" && v.DRAIN_SECS === "0") w.push("Set a drain of 5 to 10 seconds so rolling updates drop no request.");
     if (["docker run", "Compose", "Kubernetes"].includes(target.label) && ups.some((u) => /127\.0\.0\.1|localhost/.test(u))) w.push("Inside a container, 127.0.0.1 is the container itself. Use host.docker.internal, a service name, or the host's IP.");
     return w;
   }
@@ -333,39 +355,39 @@
   }
   tabs($("#cfg-tabs"), targets, (t) => { target = t; renderCfg(); });
   form.addEventListener("input", renderCfg);
+  const randKey = () => [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
   $("#gen-key").addEventListener("click", () => {
-    const bytes = crypto.getRandomValues(new Uint8Array(32));
-    const key = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
     const ta = form.elements.API_KEYS;
-    ta.value = (ta.value.trim() ? ta.value.trim() + "\n" : "") + key;
+    ta.value = (ta.value.trim() ? ta.value.trim() + "\n" : "") + randKey();
     renderCfg();
   });
+  $("#gen-admin").addEventListener("click", () => { form.elements.ADMIN_KEYS.value = randKey(); renderCfg(); });
 
   /* ───────── code samples ───────── */
   const langs = [
-    { label: "curl", code: 'curl -N http://localhost:8080/v1/chat/completions \\\n  -H "Authorization: Bearer my-secret-key" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"model":"llama3","stream":true,"messages":[{"role":"user","content":"Hello!"}]}\'' },
-    { label: "Python", code: 'from openai import OpenAI\n\nclient = OpenAI(base_url="http://localhost:8080/v1", api_key="my-secret-key")\nstream = client.chat.completions.create(\n    model="llama3", stream=True,\n    messages=[{"role": "user", "content": "Hello"}],\n)\nfor part in stream:\n    print(part.choices[0].delta.content or "", end="")' },
+    { label: "curl", code: 'curl -N http://localhost:8080/v1/chat/completions \\\n  -H "Authorization: Bearer $KEY" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"model":"llama3","stream":true,"messages":[{"role":"user","content":"Hello!"}]}\'' },
+    { label: "Python", code: 'import os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="http://localhost:8080/v1", api_key=os.environ["KEY"])\nstream = client.chat.completions.create(\n    model="llama3", stream=True,\n    messages=[{"role": "user", "content": "Hello"}],\n)\nfor part in stream:\n    print(part.choices[0].delta.content or "", end="")' },
     { label: "JavaScript", code: 'const res = await fetch("/v1/chat/completions", {\n  method: "POST",\n  headers: { "Content-Type": "application/json", Authorization: "Bearer " + KEY },\n  body: JSON.stringify({ model: "llama3", stream: true, messages }),\n});\nconst reader = res.body.getReader();\nconst dec = new TextDecoder();\nfor (;;) {\n  const { done, value } = await reader.read();\n  if (done) break;\n  render(dec.decode(value));\n}' },
   ];
   tabs($("#lang-tabs"), langs, (l) => { $("#lang-code").textContent = l.code; });
 
   /* ───────── endpoint explorer ───────── */
   const routes = [
-    { path: "/v1/*", method: "ANY", access: "API key", desc: "Proxied to the AI backends with round-robin and failover. Auth runs first, then the per-IP rate limit. Request bodies up to MAX_BODY_BYTES; responses are streamed without buffering; 300 s timeout.",
+    { path: "/v1/*", method: "ANY", access: "user key", desc: "Proxied to the AI backends with load balancing and failover. Authentication runs first, then the key's quota and the per-IP limit. Request bodies up to MAX_BODY_BYTES; responses are streamed without buffering. The request id is forwarded to the backend.",
       curl: 'curl -N localhost:8080/v1/chat/completions \\\n  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \\\n  -d \'{"model":"llama3","stream":true,"messages":[...]}\'',
-      res: "HTTP/1.1 200 OK\ncontent-type: text/event-stream\nx-accel-buffering: no\nx-request-id: 1a2b-7\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n…",
-      codes: "200/4xx from the backend · 401 bad key · 413 too large · 429 rate limited · 502 no backend · 503 overloaded" },
-    { path: "/healthz", method: "GET", access: "public", desc: "Liveness probe. Always ok while the process is serving.", curl: "curl -i localhost:8080/healthz", res: "HTTP/1.1 200 OK\n\nok", codes: "200" },
-    { path: "/readyz", method: "GET", access: "public", desc: "Readiness probe. 200 as soon as one backend answers an HTTP request within 2 s, 503 otherwise.", curl: "curl -i localhost:8080/readyz", res: "HTTP/1.1 200 OK", codes: "200 ready · 503 no backend reachable" },
-    { path: "/metrics", method: "GET", access: "API key", desc: "Prometheus exposition format. Scrape it with an Authorization header.", curl: 'curl localhost:8080/metrics -H "Authorization: Bearer $KEY"',
-      res: "# HELP ferrum_requests_total HTTP requests received\n# TYPE ferrum_requests_total counter\nferrum_requests_total 1042\nferrum_failovers_total 3\nferrum_backend_up{backend=\"http://gpu1:8000\"} 0\nferrum_backend_up{backend=\"http://gpu2:8000\"} 1", codes: "200 · 401" },
-    { path: "/_ferrum/stats", method: "GET", access: "API key", desc: "The same counters as JSON. The dashboard polls it every 2 seconds.", curl: 'curl localhost:8080/_ferrum/stats -H "Authorization: Bearer $KEY"',
-      res: '{"version":"0.2.0","uptime_secs":3600,"requests":1042,"in_flight":2,\n "proxied":880,"upstream_errors":3,"failovers":3,"rate_limited":12,\n "unauthorized":5,"backends":[{"url":"http://gpu1:8000","up":false},\n {"url":"http://gpu2:8000","up":true}]}', codes: "200 · 401" },
-    { path: "/_ferrum", method: "GET", access: "public", desc: "Built-in dashboard. The page itself contains no data; type a key in the page to load /_ferrum/stats. The key is kept in sessionStorage only.", curl: "open http://localhost:8080/_ferrum", res: "HTML page (no inline script, CSP-compatible)", codes: "200" },
-    { path: "/*", method: "GET", access: "public", desc: "Everything else is served from PUBLIC_DIR, with precompressed .br/.gz files when present, on-the-fly compression otherwise, and index.html as the fallback for client-side routes.", curl: "curl -I localhost:8080/some/spa/route", res: "HTTP/1.1 200 OK\ncontent-type: text/html\ncontent-security-policy: default-src 'self'; …\nx-frame-options: DENY\nstrict-transport-security: max-age=63072000; includeSubDomains", codes: "200 · 304" },
+      res: "HTTP/2 200\ncontent-type: text/event-stream\nx-accel-buffering: no\nx-request-id: a1b2c3-19b3f-7\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n…",
+      codes: "Backend status passed through. 401 missing or bad key, 403 admin key, 408 no headers in time, 413 too large, 429 quota or rate limit (see x-ratelimit-scope), 502 no backend, 503 overloaded." },
+    { path: "/healthz", method: "GET", access: "public", desc: "Liveness probe. Always ok while the process is serving. Not written to the access log.", curl: "curl -i localhost:8080/healthz", res: "HTTP/1.1 200 OK\n\nok", codes: "200" },
+    { path: "/readyz", method: "GET", access: "public", desc: "Readiness probe. 503 while the instance drains after SIGTERM. With health checks on, 200 while at least one backend is healthy; otherwise 200 as soon as one backend answers within HEALTH_CHECK_TIMEOUT_SECS.", curl: "curl -i localhost:8080/readyz", res: "HTTP/1.1 200 OK\n\nready", codes: "200 ready, 503 draining or no backend" },
+    { path: "/metrics", method: "GET", access: "admin key", desc: "Prometheus format: histograms, per-backend and per-key series, cache, Redis and reload counters. Needs an admin key once ADMIN_KEYS is set.", curl: 'curl localhost:8080/metrics -H "Authorization: Bearer $ADMIN_KEY"',
+      res: "ferrum_requests_total 1042\nferrum_active_streams 5\nferrum_backend_up{backend=\"http://gpu1:8000\"} 0\nferrum_backend_active_requests{backend=\"http://gpu2:8000\"} 5\nferrum_backend_ttfb_seconds_bucket{backend=\"http://gpu2:8000\",le=\"0.5\"} 431\nferrum_key_requests_total{key=\"web-app\"} 300", codes: "200, 401, 403 with a user key" },
+    { path: "/_ferrum/stats", method: "GET", access: "admin key", desc: "The same data as JSON. The dashboard polls it every 2 seconds.", curl: 'curl localhost:8080/_ferrum/stats -H "Authorization: Bearer $ADMIN_KEY"',
+      res: '{"version":"0.3.0","instance":"a1b2c3","draining":false,\n "requests":1042,"active_streams":5,"failovers":3,\n "shared_limits":true,\n "backends":[{"url":"http://gpu1:8000","up":false,"active":0,...},\n            {"url":"http://gpu2:8000","up":true,"active":5,"ttfb_p95":0.5}],\n "keys":[{"name":"web-app","requests":300,"rate_limited":2}]}', codes: "200, 401, 403 with a user key" },
+    { path: "/_ferrum", method: "GET", access: "public", desc: "Built-in dashboard. The page itself contains no data; paste a key in the page to load /_ferrum/stats. The key is kept in sessionStorage only. DASHBOARD=false removes it.", curl: "open http://localhost:8080/_ferrum", res: "HTML page (no inline script, CSP-compatible)", codes: "200" },
+    { path: "/*", method: "GET", access: "public", desc: "Everything else is served from PUBLIC_DIR, with precompressed .br and .gz files when present, on-the-fly compression otherwise, and index.html as the fallback for client-side routes.", curl: "curl -I localhost:8080/some/spa/route", res: "HTTP/1.1 200 OK\ncontent-type: text/html\ncontent-security-policy: default-src 'self'; …\nx-frame-options: DENY\nstrict-transport-security: max-age=63072000; includeSubDomains", codes: "200, 304, 405 for other methods" },
   ];
   const rBtns = routes.map((r, i) => h("li", {}, h("button", { type: "button", role: "tab", "aria-selected": "false", onclick: () => showRoute(i) },
-    h("span", { text: r.path }), h("span", { class: "tag" + (r.access === "API key" ? " key" : ""), text: r.access }))));
+    h("span", { text: r.path }), h("span", { class: "tag" + (r.access === "public" ? "" : " key"), text: r.access }))));
   $("#routes").replaceChildren(...rBtns);
   function showRoute(i) {
     const r = routes[i];
@@ -383,12 +405,14 @@
   /* ───────── comparison ───────── */
   const tools = ["Ferrum", "nginx", "Caddy", "LiteLLM proxy", "Ollama alone"];
   const rows = [
-    ["Static site + SPA fallback", "yyy--"], ["Streaming AI reverse proxy", "ypyy-"], ["Failover across model backends", "ypyy-"],
-    ["API-key auth (several keys)", "yppy-"], ["Per-IP rate limiting", "yypp-"], ["Prometheus metrics", "ypyp-"],
-    ["Built-in dashboard", "y--y-"], ["Automatic HTTPS", "--y--"], ["Per-key quotas and budgets", "---y-"],
-    ["Translation between providers", "---y-"], ["Single static binary, no runtime", "yyy-y"],
+    ["Static site with SPA fallback", "yyy--"], ["Streaming AI reverse proxy", "ypyy-"], ["Failover across model backends", "ypyy-"],
+    ["Active health checks", "ypyp-"], ["Least-connections balancing", "yyyy-"], ["API keys with roles", "yppy-"],
+    ["Per-key quotas", "yppy-"], ["Rate limits shared across instances", "yppy-"], ["Live reload of keys and backends", "yyyy-"],
+    ["HTTPS with your certificate", "yyyp-"], ["Automatic certificates (ACME)", "-py--"], ["Prometheus metrics", "ypyp-"],
+    ["Built-in dashboard", "y--y-"], ["Spend tracking and budgets", "---y-"], ["Translation between provider APIs", "---y-"],
+    ["Single binary, no runtime", "yyy-y"],
   ];
-  const sym = { y: ["✓", "y", "built in"], p: ["◐", "p", "with extra config or plugins"], "-": ["—", "n", "not provided"] };
+  const sym = { y: ["✓", "y", "built in"], p: ["◐", "p", "with extra configuration, paid editions or plugins"], "-": ["✗", "n", "not provided"] };
   $("#cmp").replaceChildren(
     h("thead", {}, h("tr", {}, h("th", { text: "" }), ...tools.map((t, i) => h("th", { class: i ? "" : "us", text: t })))),
     h("tbody", {}, ...rows.map(([name, v]) => h("tr", {}, h("td", { text: name }),
@@ -397,9 +421,9 @@
 
   /* ───────── status board ───────── */
   const status = {
-    available: [["Static files and SPA fallback", "gzip / brotli / zstd, precompressed files"], ["Streaming /v1/* proxy", "round-robin, failover, cooldown"], ["Multiple API keys", "constant-time check"], ["Rate limiting and load shedding", "per IP, concurrency cap, body and time limits"], ["Security headers", "CSP, HSTS, X-Frame-Options, COOP…"], ["Observability", "Prometheus, JSON stats, dashboard, x-request-id"], ["Operations", "/healthz, /readyz, --healthcheck, graceful shutdown"]],
-    next: [["Native TLS (rustls)", "run without a proxy in front"], ["Latency histograms", "time to first token, total duration"], ["Per-backend counters", "requests and errors per upstream"]],
-    planned: [["Per-key quotas", "requests per day / per minute per key"], ["Key reload without restart", "SIGHUP or file watch"], ["Response cache", "identical non-streamed requests"], ["Configuration hot reload", "change backends live"]],
+    available: [["Static files and SPA fallback", "gzip, brotli, zstd, precompressed files"], ["Streaming /v1/* proxy", "round-robin, least-connections, failover"], ["Active health checks", "backends taken out and brought back on their own"], ["Keys for teams", "named, hashed, roles, per-key quotas"], ["Cluster-wide limits", "per IP and per key, shared through Redis"], ["Live reload and drain", "keys, backends, certificate; graceful SIGTERM"], ["Native HTTPS", "TLS 1.2 and 1.3, HTTP/2, rustls"], ["Observability", "histograms, per-backend and per-key metrics, JSON logs"], ["Packaging", "static binaries, Docker image, Kubernetes, Helm, alerts"]],
+    next: [["OpenTelemetry traces", "spans from the edge to the model server"], ["Token usage per key", "read from backend responses"]],
+    planned: [["Automatic certificates", "ACME, Let's Encrypt"], ["Routing by model name", "different backend pools per model"]],
   };
   for (const [k, items] of Object.entries(status)) $(`#st-${k}`).replaceChildren(...items.map(([t, s]) => h("li", {}, t, h("small", { text: s }))));
 

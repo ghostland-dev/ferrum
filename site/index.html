@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Ferrum · Rust web server and AI gateway</title>
-<meta name="description" content="Ferrum is a fast, secure, lightweight Rust web server with a built-in AI inference gateway: streaming proxy, failover, API keys, rate limiting and metrics in one ~7 MB binary.">
-<meta property="og:title" content="Ferrum · Rust web server and AI gateway">
-<meta property="og:description" content="Serve your web app and your language models from one ~7 MB Rust binary.">
+<title>Ferrum: Rust web server and AI gateway</title>
+<meta name="description" content="Ferrum is a Rust web server with a built-in AI inference gateway: streaming proxy, failover, health checks, API keys with quotas, cluster-wide rate limits, HTTPS and metrics in one binary.">
+<meta property="og:title" content="Ferrum: Rust web server and AI gateway">
+<meta property="og:description" content="Serve your web app and your language models from one Rust binary, on one machine or across a cluster.">
 <meta name="theme-color" content="#e2571c">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
@@ -16,7 +16,7 @@
 
 <header class="nav">
   <div class="wrap nav-inner">
-    <a class="brand" href="#top" aria-label="Ferrum home"><img src="logo.svg" alt="" width="30" height="30"><span>Ferrum</span><em>v0.2</em></a>
+    <a class="brand" href="#top" aria-label="Ferrum home"><img src="logo.svg" alt="" width="30" height="30"><span>Ferrum</span><em>v0.3</em></a>
     <nav aria-label="Sections">
       <a href="#why">Why</a>
       <a href="#use-cases">Use cases</a>
@@ -24,6 +24,7 @@
       <a href="#configure">Configure</a>
       <a href="#api">API</a>
       <a href="#compare">Compare</a>
+      <a href="#cluster">Cluster</a>
       <a href="#status">Status</a>
       <a href="docs.html">Docs</a>
     </nav>
@@ -41,7 +42,7 @@
     <div>
       <img class="wordmark" src="logo-wordmark.svg" alt="Ferrum: web server and AI gateway" width="760" height="256">
       <h1>Serve your web app <span class="grad">and</span> your models from one binary.</h1>
-      <p class="lead">Ferrum is a Rust web server with a built-in AI inference gateway. Streaming proxy, automatic failover, API keys, rate limiting, security headers and Prometheus metrics, in a single ~7&nbsp;MB executable with no runtime.</p>
+      <p class="lead">Ferrum is a Rust web server with a built-in AI inference gateway. Streaming proxy, failover and health checks, API keys with quotas, cluster-wide rate limits, native HTTPS and Prometheus metrics, in a single executable with no runtime.</p>
       <div class="cta">
         <a class="btn" href="#quick-start">Get started</a>
         <a class="btn ghost" href="docs.html">Read the docs</a>
@@ -64,14 +65,14 @@
     <h2>Things you get with zero plugins</h2>
     <p class="sub">Most of these can be rebuilt by stacking other tools. With Ferrum you don't have to.</p>
     <div class="cards">
-      <article class="card"><b>01</b><h3>Web app + AI gateway, one binary</h3><p>Static site with SPA fallback and an OpenAI-compatible <code>/v1/*</code> proxy from the same executable. No Python, no Node, no OpenSSL.</p></article>
-      <article class="card"><b>02</b><h3>Failover that never breaks a stream</h3><p>A dead backend or a 502/503/504 is retried on the next one <em>before</em> the first byte. Once tokens flow, a stream is never replayed or duplicated.</p></article>
-      <article class="card"><b>03</b><h3>Zero-buffer streaming</h3><p>Responses are piped as they arrive and tagged <code>x-accel-buffering: no</code>, so a proxy in front won't hold tokens back either.</p></article>
-      <article class="card"><b>04</b><h3>Your model stays private</h3><p>The client's <code>Authorization</code> is never forwarded. Only <code>Content-Type</code> and <code>Accept</code> reach the backend, plus an upstream key clients never see.</p></article>
-      <article class="card"><b>05</b><h3>Auth before rate limiting</h3><p>Requests without a valid key can't burn real users' rate-limit budget, and are counted on their own in <code>ferrum_unauthorized_total</code>.</p></article>
-      <article class="card"><b>06</b><h3>Distroless-ready</h3><p><code>ferrum --healthcheck</code> probes the server itself, so Docker <code>HEALTHCHECK</code> works in an image with no shell and no curl.</p></article>
-      <article class="card"><b>07</b><h3>Live dashboard built in</h3><p><code>/_ferrum</code> shows traffic, failovers and backend health. CSP-clean, no inline script, and empty until you enter a key.</p></article>
-      <article class="card"><b>08</b><h3>Constant-time keys</h3><p>Every request is checked against <em>all</em> keys without short-circuiting, so response timing reveals nothing about them.</p></article>
+      <article class="card"><b>01</b><h3>Web app and AI gateway, one binary</h3><p>Static site with SPA fallback and an OpenAI-compatible <code>/v1/*</code> proxy from the same executable. No Python, no Node, no OpenSSL.</p></article>
+      <article class="card"><b>02</b><h3>Failover that never breaks a stream</h3><p>A dead backend or a 502, 503 or 504 is retried on the next one <em>before</em> the first byte. Once tokens flow, a stream is never replayed or duplicated.</p></article>
+      <article class="card"><b>03</b><h3>Health-aware balancing</h3><p>Round-robin or least-connections. Active health checks take a backend out and bring it back without waiting for user traffic.</p></article>
+      <article class="card"><b>04</b><h3>Keys built for teams</h3><p>Named keys with roles and per-key quotas, stored as SHA-256 hashes and compared in constant time. Separate admin keys for monitoring.</p></article>
+      <article class="card"><b>05</b><h3>Limits that hold across a cluster</h3><p>With Redis, rate limits and quotas are shared by every instance. If Redis goes away, you choose: local limits or refuse traffic.</p></article>
+      <article class="card"><b>06</b><h3>Changes without restarts</h3><p>Keys, backends and the TLS certificate reload live. An invalid file is refused and the previous one keeps working. <code>SIGTERM</code> drains traffic first.</p></article>
+      <article class="card"><b>07</b><h3>Native HTTPS</h3><p>TLS 1.2 and 1.3 with HTTP/2 through rustls, post-quantum key exchange offered first. Certificates renewed on disk are picked up on their own.</p></article>
+      <article class="card"><b>08</b><h3>Observability included</h3><p>Latency histograms per backend, counters per key, JSON access logs with request ids carried to your backends, and a live dashboard.</p></article>
     </div>
   </div>
 </section>
@@ -89,7 +90,7 @@
   <div class="wrap">
     <p class="eyebrow">Interactive</p>
     <h2>Failover simulator</h2>
-    <p class="sub">This runs the same algorithm as <code>src/main.rs</code>: round-robin, healthy backends first, a paused backend is retried after the cooldown, and a stream that has started is never replayed. <b>Click a backend to take it down or bring it back.</b></p>
+    <p class="sub">This follows the same rules as <code>src/backends.rs</code> and <code>src/proxy.rs</code>: round-robin, healthy backends first, a paused backend is retried after the cooldown, and a stream that has started is never replayed. <b>Click a backend to take it down or bring it back.</b></p>
     <div class="sim">
       <div class="sim-stage">
         <div class="sim-col">
@@ -124,13 +125,13 @@
   <div class="wrap">
     <p class="eyebrow">Interactive</p>
     <h2>Configuration generator</h2>
-    <p class="sub">Ferrum reads environment variables only. Fill in what you need and copy the result for your deployment target.</p>
+    <p class="sub">Ferrum is configured with environment variables. Fill in what you need and copy the result for your deployment target, then check it with <code>ferrum --check-config</code>.</p>
     <div class="cfg">
       <form class="cfg-form" id="cfg" autocomplete="off">
         <label>Backends <small>one URL per line (UPSTREAM_URLS)</small>
           <textarea name="UPSTREAM_URLS" rows="3">http://127.0.0.1:11434</textarea></label>
         <label>API keys <small>one per line (API_KEYS)</small>
-          <textarea name="API_KEYS" rows="2" placeholder="leave empty = open access"></textarea>
+          <textarea name="API_KEYS" rows="2" placeholder="at least 16 characters each"></textarea>
           <button type="button" class="link" id="gen-key">+ generate a random key</button></label>
         <div class="row">
           <label>Listen address <small>BIND</small><input name="BIND" value="0.0.0.0:8080"></label>
@@ -144,7 +145,28 @@
           <label>Max concurrency <small>MAX_CONCURRENCY</small><input name="MAX_CONCURRENCY" type="number" min="1" value="1024"></label>
           <label>Max body (MiB) <small>MAX_BODY_BYTES</small><input name="MAX_BODY_MIB" type="number" min="1" value="10"></label>
         </div>
+        <div class="row">
+          <label>Load balancing <small>LB_STRATEGY</small>
+            <select name="LB_STRATEGY"><option value="round_robin">round_robin</option><option value="least_conn">least_conn</option></select></label>
+          <label>Health checks every (s) <small>HEALTH_CHECK_INTERVAL_SECS, 0 = off</small><input name="HEALTH_CHECK_INTERVAL_SECS" type="number" min="0" value="0"></label>
+        </div>
+        <div class="row">
+          <label>Health check path <small>HEALTH_CHECK_PATH</small><input name="HEALTH_CHECK_PATH" value="/"></label>
+          <label>Quota per key (req/min) <small>KEY_RATE_LIMIT_RPM, 0 = none</small><input name="KEY_RATE_LIMIT_RPM" type="number" min="0" value="0"></label>
+        </div>
+        <label>Admin key <small>for Prometheus and the dashboard only (ADMIN_KEYS)</small><input name="ADMIN_KEYS" placeholder="recommended">
+          <button type="button" class="link" id="gen-admin">+ generate</button></label>
+        <label>Redis <small>shares limits across instances (REDIS_URL)</small><input name="REDIS_URL" placeholder="redis://redis:6379 (optional)"></label>
+        <div class="row">
+          <label>TLS certificate <small>TLS_CERT_FILE</small><input name="TLS_CERT_FILE" placeholder="optional"></label>
+          <label>TLS key <small>TLS_KEY_FILE</small><input name="TLS_KEY_FILE" placeholder="optional"></label>
+        </div>
         <label>Upstream key <small>sent to backends, never to clients (UPSTREAM_API_KEY)</small><input name="UPSTREAM_API_KEY" placeholder="optional"></label>
+        <div class="row">
+          <label>Drain on shutdown (s) <small>DRAIN_SECS</small><input name="DRAIN_SECS" type="number" min="0" value="0"></label>
+          <label>Log format <small>LOG_FORMAT</small>
+            <select name="LOG_FORMAT"><option>text</option><option>json</option></select></label>
+        </div>
         <label class="check"><input type="checkbox" name="TRUST_PROXY"> Behind a trusted reverse proxy <small>TRUST_PROXY</small></label>
         <label>Log level <small>RUST_LOG</small>
           <select name="RUST_LOG"><option>info</option><option>warn</option><option>error</option><option>debug</option></select></label>
@@ -164,9 +186,9 @@
       <p class="eyebrow">Quick start</p>
       <h2>Running in a minute</h2>
       <ol class="steps">
-        <li><b>Build</b> with a recent stable Rust toolchain.<pre><code>cargo build --release</code></pre></li>
-        <li><b>Run</b> it in front of a local Ollama.<pre><code>API_KEYS=my-secret-key \
-UPSTREAM_URLS=http://127.0.0.1:11434 \
+        <li><b>Build</b> with Rust 1.88 or newer, or download a binary from the releases page.<pre><code>cargo build --release</code></pre></li>
+        <li><b>Run</b> it in front of a local Ollama.<pre><code>export KEY=$(openssl rand -hex 32)
+API_KEYS=$KEY UPSTREAM_URLS=http://127.0.0.1:11434 \
 ./target/release/ferrum</code></pre></li>
         <li><b>Open</b> <code>http://localhost:8080</code> for your site and <code>/_ferrum</code> for the dashboard.</li>
       </ol>
@@ -193,20 +215,26 @@ docker compose exec ollama ollama pull llama3</code></pre>
       <ul class="routes" id="routes"></ul>
       <div class="route-detail" id="route-detail"></div>
     </div>
-    <h3 class="h3">Metrics exposed on <code>/metrics</code></h3>
+    <h3 class="h3">Main metrics on <code>/metrics</code></h3>
+    <p class="sub">The full list of 28 metrics is in the <a href="docs.html?p=OBSERVABILITY">observability guide</a>, with ready-made alert rules.</p>
     <div class="table-wrap">
       <table class="tbl">
         <thead><tr><th>Metric</th><th>Type</th><th>Meaning</th></tr></thead>
         <tbody>
           <tr><td><code>ferrum_requests_total</code></td><td>counter</td><td>HTTP requests received</td></tr>
-          <tr><td><code>ferrum_in_flight_requests</code></td><td>gauge</td><td>Requests in flight (until response headers)</td></tr>
-          <tr><td><code>ferrum_proxied_total</code></td><td>counter</td><td>Requests sent to the AI gateway</td></tr>
-          <tr><td><code>ferrum_upstream_errors_total</code></td><td>counter</td><td>Backend connection failures</td></tr>
-          <tr><td><code>ferrum_failovers_total</code></td><td>counter</td><td>Failovers to another backend</td></tr>
-          <tr><td><code>ferrum_rate_limited_total</code></td><td>counter</td><td>Requests rejected with 429</td></tr>
-          <tr><td><code>ferrum_unauthorized_total</code></td><td>counter</td><td>Requests rejected with 401</td></tr>
-          <tr><td><code>ferrum_uptime_seconds</code></td><td>gauge</td><td>Uptime</td></tr>
-          <tr><td><code>ferrum_backend_up{backend="…"}</code></td><td>gauge</td><td>1 if the backend is available, 0 while paused</td></tr>
+          <tr><td><code>ferrum_request_duration_seconds</code></td><td>histogram</td><td>Time until response headers, all routes</td></tr>
+          <tr><td><code>ferrum_active_streams</code></td><td>gauge</td><td>Responses still streaming to clients</td></tr>
+          <tr><td><code>ferrum_failovers_total</code></td><td>counter</td><td>Requests retried on another backend</td></tr>
+          <tr><td><code>ferrum_rate_limited_total</code></td><td>counter</td><td>429 answers, per IP and per key</td></tr>
+          <tr><td><code>ferrum_unauthorized_total</code></td><td>counter</td><td>401 answers</td></tr>
+          <tr><td><code>ferrum_backend_up{backend}</code></td><td>gauge</td><td>1 if the backend is available</td></tr>
+          <tr><td><code>ferrum_backend_active_requests{backend}</code></td><td>gauge</td><td>Requests using the backend, streams included</td></tr>
+          <tr><td><code>ferrum_backend_ttfb_seconds{backend}</code></td><td>histogram</td><td>Time to first byte (first token) per backend</td></tr>
+          <tr><td><code>ferrum_backend_errors_total{backend}</code></td><td>counter</td><td>Connection errors, 502/503/504, broken streams</td></tr>
+          <tr><td><code>ferrum_key_requests_total{key}</code></td><td>counter</td><td>Requests per key name</td></tr>
+          <tr><td><code>ferrum_key_rate_limited_total{key}</code></td><td>counter</td><td>Requests refused by that key's quota</td></tr>
+          <tr><td><code>ferrum_shared_limits</code></td><td>gauge</td><td>1 while limits are shared through Redis</td></tr>
+          <tr><td><code>ferrum_config_reload_errors_total</code></td><td>counter</td><td>Reloads refused because a file was invalid</td></tr>
         </tbody>
       </table>
     </div>
@@ -217,44 +245,67 @@ docker compose exec ollama ollama pull llama3</code></pre>
   <div class="wrap">
     <p class="eyebrow">Honest comparison</p>
     <h2>How Ferrum compares</h2>
-    <p class="sub">Defaults without third-party plugins, as of v0.2. <span class="y">✓</span> built in · <span class="p">◐</span> possible with extra config, modules or plugins · <span class="n">—</span> not provided.</p>
+    <p class="sub">Built-in features without third-party plugins, as of Ferrum 0.3. <span class="y">✓</span> built in, <span class="p">◐</span> possible with extra configuration, modules, paid editions or plugins, <span class="n">✗</span> not provided.</p>
     <div class="table-wrap">
       <table class="tbl cmp" id="cmp"></table>
     </div>
     <div class="callout">
-      <b>When to use something else.</b> If you need per-user budgets, spend tracking or one API over dozens of cloud providers, use LiteLLM. If you need automatic HTTPS today, put Caddy in front of Ferrum. Ferrum is a pass-through gateway for OpenAI-compatible backends, not a translation layer.
+      <b>When to pick something else.</b> For spend tracking, per-user budgets or one API over dozens of cloud providers, use LiteLLM. For automatic certificates, put Caddy in front or use cert-manager. Ferrum is a pass-through gateway for OpenAI-compatible backends, not a translation layer.
     </div>
   </div>
 </section>
 
-<section id="status">
+<section id="cluster">
+  <div class="wrap">
+    <p class="eyebrow">Production</p>
+    <h2>Built to run as a cluster</h2>
+    <p class="sub">Instances keep no state on disk and don't talk to each other, so you scale by adding replicas. Here is what each piece does.</p>
+    <div class="cards">
+      <article class="card"><h3>Shared limits</h3><p>Set <code>REDIS_URL</code> and per-IP limits and per-key quotas apply to the whole cluster, with one atomic Redis call per request and a 250&nbsp;ms timeout.</p></article>
+      <article class="card"><h3>Rolling updates</h3><p>On <code>SIGTERM</code>, <code>/readyz</code> turns 503 for <code>DRAIN_SECS</code>, then streams in progress get time to finish. No request is dropped.</p></article>
+      <article class="card"><h3>Readiness that means something</h3><p><code>/readyz</code> follows the health checks, so a node that lost all its GPUs leaves the rotation until one comes back.</p></article>
+      <article class="card"><h3>Ready-made manifests</h3><p>Kubernetes Deployment, Service, PodDisruptionBudget and autoscaler, a Helm chart, Prometheus alerts, all checked in CI.</p></article>
+    </div>
+    <div class="code-box" style="margin-top:20px"><button class="copy" type="button" data-copy="k8s-code">Copy</button><pre><code id="k8s-code">kubectl create secret generic ferrum-keys --from-file=keys=./keys \
+  --from-literal=admin-keys="$(openssl rand -hex 32)" \
+  --from-literal=redis-url="redis://:password@redis:6379"
+kubectl apply -k deploy/kubernetes
+
+# or
+helm install ferrum deploy/helm/ferrum --set keys.existingSecret=ferrum-keys</code></pre></div>
+    <p class="note">Read the <a href="docs.html?p=CLUSTERING">clustering guide</a> for what is shared and what isn't, sizing and a production checklist.</p>
+  </div>
+</section>
+
+<section id="status" class="band">
   <div class="wrap">
     <p class="eyebrow">Project status</p>
     <h2>What works today, what's being built</h2>
-    <p class="sub">Ferrum is <b>beta (v0.2)</b>. Everything in <i>Available</i> is implemented and covered by the end-to-end test suite (<code>scripts/smoke.sh</code>).</p>
+    <p class="sub">Everything in <i>Available</i> is implemented and covered by the end-to-end test suite (<code>scripts/smoke.sh</code>), which runs the real binary against real processes on every commit. Breaking changes before 1.0 are listed in the changelog.</p>
     <div class="board">
-      <div class="col ok"><h3>Available <span>v0.2</span></h3><ul id="st-available"></ul></div>
+      <div class="col ok"><h3>Available <span>v0.3</span></h3><ul id="st-available"></ul></div>
       <div class="col wip"><h3>Next up <span>building</span></h3><ul id="st-next"></ul></div>
       <div class="col plan"><h3>Planned <span>later</span></h3><ul id="st-planned"></ul></div>
     </div>
     <div class="callout">
-      <b>Known limitations.</b> No built-in TLS yet; <code>/v1/*</code> bodies are held in memory up to <code>MAX_BODY_BYTES</code>; metrics are global counters; rate limiting is per instance.
+      <b>Known limitations.</b> No automatic certificates (ACME). <code>/v1/*</code> bodies are held in memory up to <code>MAX_BODY_BYTES</code>. Shared limits use fixed windows, which can briefly allow up to twice the limit at a window boundary. The response cache is per instance. No independent security audit yet.
     </div>
   </div>
 </section>
 
-<section id="docs" class="band">
+<section id="docs">
   <div class="wrap">
     <p class="eyebrow">Read more</p>
     <h2>Documentation</h2>
     <div class="cards docs">
-      <a class="card link-card" href="docs.html?p=CONFIGURATION"><h3>Configuration →</h3><p>Every variable, default, command-line flag and fixed limit.</p></a>
+      <a class="card link-card" href="docs.html?p=CONFIGURATION"><h3>Configuration →</h3><p>Every variable and default, keys file, command line and signals.</p></a>
+      <a class="card link-card" href="docs.html?p=CLUSTERING"><h3>Clustering →</h3><p>Shared limits, readiness, rolling updates, sizing and checklist.</p></a>
       <a class="card link-card" href="docs.html?p=API"><h3>HTTP API →</h3><p>Routes, forwarded headers, status codes, streaming and timeouts.</p></a>
-      <a class="card link-card" href="docs.html?p=ARCHITECTURE"><h3>Architecture →</h3><p>Middleware stack, request lifecycle and design choices.</p></a>
-      <a class="card link-card" href="docs.html?p=DEPLOYMENT"><h3>Deployment →</h3><p>Docker, Compose, systemd, Caddy, nginx, Kubernetes.</p></a>
-      <a class="card link-card" href="docs.html?p=OBSERVABILITY"><h3>Observability →</h3><p>Metrics, PromQL queries, alerts, dashboard and logs.</p></a>
-      <a class="card link-card" href="docs.html?p=SECURITY"><h3>Security model →</h3><p>Threat model, what Ferrum doesn't do, production checklist.</p></a>
-      <a class="card link-card" href="docs.html?p=TROUBLESHOOTING"><h3>Troubleshooting →</h3><p>Buffered tokens, 401, 429, 502, Docker networking and more.</p></a>
+      <a class="card link-card" href="docs.html?p=ARCHITECTURE"><h3>Architecture →</h3><p>Request lifecycle, modules, health, live reload and design choices.</p></a>
+      <a class="card link-card" href="docs.html?p=DEPLOYMENT"><h3>Deployment →</h3><p>Binaries, Docker, systemd, Kubernetes, Helm, HTTPS and proxies.</p></a>
+      <a class="card link-card" href="docs.html?p=OBSERVABILITY"><h3>Observability →</h3><p>Every metric, PromQL queries, alert rules, dashboard and logs.</p></a>
+      <a class="card link-card" href="docs.html?p=SECURITY"><h3>Security model →</h3><p>Defaults, threat model, what Ferrum doesn't do, checklist.</p></a>
+      <a class="card link-card" href="docs.html?p=TROUBLESHOOTING"><h3>Troubleshooting →</h3><p>Start-up errors, 401, 403, 429, 502, buffering, Redis and more.</p></a>
       <a class="card link-card" href="docs.html?p=DEVELOPMENT"><h3>Development →</h3><p>Build, tests, CI, code tour and release process.</p></a>
     </div>
   </div>
@@ -265,7 +316,7 @@ docker compose exec ollama ollama pull llama3</code></pre>
 <footer class="foot">
   <div class="wrap foot-inner">
     <div class="brand"><img src="logo.svg" alt="" width="24" height="24"><span>Ferrum</span></div>
-    <p>Released under the MIT license. <a href="https://github.com/ghostland-dev/ferrum">Source on GitHub</a> · <a href="https://github.com/ghostland-dev/ferrum/blob/main/CHANGELOG.md">Changelog</a> · <a href="https://github.com/ghostland-dev/ferrum/blob/main/CONTRIBUTING.md">Contributing</a></p>
+    <p>Released under the MIT license. <a href="https://github.com/ghostland-dev/ferrum">Source on GitHub</a>, <a href="https://github.com/ghostland-dev/ferrum/releases">releases</a>, <a href="https://github.com/ghostland-dev/ferrum/blob/main/CHANGELOG.md">changelog</a> and <a href="https://github.com/ghostland-dev/ferrum/blob/main/CONTRIBUTING.md">contributing guide</a>.</p>
   </div>
 </footer>
 

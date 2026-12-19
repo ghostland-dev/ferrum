@@ -4,6 +4,7 @@
   const DOCS = [
     { id: "CONFIGURATION", title: "Configuration", group: "Guides" },
     { id: "DEPLOYMENT", title: "Deployment", group: "Guides" },
+    { id: "CLUSTERING", title: "Clustering", group: "Guides" },
     { id: "TROUBLESHOOTING", title: "Troubleshooting", group: "Guides" },
     { id: "API", title: "HTTP API", group: "Reference" },
     { id: "ARCHITECTURE", title: "Architecture", group: "Reference" },
@@ -134,7 +135,7 @@
     const d = DOCS.find((x) => x.id === id) || DOCS[0];
     if (push) history.pushState({}, "", `docs.html?p=${d.id}${hash ? "#" + hash : ""}`);
     nav.querySelectorAll("a").forEach((a) => a.classList.toggle("active", a.dataset.id === d.id));
-    document.title = `${d.title} · Ferrum docs`;
+    document.title = `${d.title}: Ferrum docs`;
     $("#doc-edit").href = `${REPO}/edit/main/${d.root ? "" : "docs/"}${d.id}.md`;
     base = d.root ? "" : "docs/";
     try {
