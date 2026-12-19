@@ -5,7 +5,12 @@ on:
     branches: [main]
     paths-ignore: ["site/**", "**.md"]
   pull_request:
+  schedule:
+    - cron: "0 6 * * 1"   # weekly, to catch new advisories
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -17,7 +22,61 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Install redis-server for the cluster tests
+        run: sudo apt-get update -q && sudo apt-get install -yq redis-server
       - run: ./scripts/smoke.sh
+        env:
+          REQUIRE_REDIS: "1"
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  deploy-files:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+      - name: Helm chart
+        run: helm lint deploy/helm/ferrum --set keys.file="ci sha256:$(printf '0%.0s' $(seq 64))"
+      - name: Kubernetes manifests
+        run: kubectl kustomize deploy/kubernetes > /dev/null
+      - name: Prometheus rules
+        run: docker run --rm -v "$PWD/deploy/prometheus:/r:ro" --entrypoint promtool prom/prometheus check rules /r/alerts.yml
+      - name: Caddyfile
+        run: docker run --rm -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 caddy validate --config /etc/caddy/Caddyfile
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          load: true
+          tags: ferrum:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Container starts and reports healthy
+        run: |
+          docker run -d --name f -e API_KEYS=ci-key-0123456789abcdef ferrum:ci
+          for i in $(seq 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' f)" = healthy ] && exit 0
+            sleep 2
+          done
+          docker logs f; exit 1

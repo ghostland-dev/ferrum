@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to rebuild, e.g. v0.3.0"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  binaries:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, docker: amd64, runner: ubuntu-latest }
+          - { arch: aarch64, docker: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: "${{ env.TAG }}" }
+      - name: Static build (musl)
+        run: |
+          docker run --rm -v "$PWD":/src -w /src rust:1-alpine sh -c \
+            'apk add -q musl-dev gcc g++ make perl && cargo build --release --locked'
+          sudo chown -R "$(id -u)" target
+          ./target/release/ferrum --version
+      - name: Package
+        run: |
+          v="${TAG#v}"
+          name="ferrum-$v-${{ matrix.arch }}-linux"
+          mkdir -p "pkg/$name" dist
+          cp target/release/ferrum README.md LICENSE CHANGELOG.md .env.example "pkg/$name/"
+          cp -r deploy "pkg/$name/"
+          tar -C pkg -czf "dist/$name.tar.gz" "$name"
+          cp target/release/ferrum "dist/ferrum-${{ matrix.docker }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist/*
+
+  publish:
+    needs: binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: "${{ env.TAG }}" }
+      - uses: actions/download-artifact@v8
+        with: { path: dist, merge-multiple: true }
+      - name: Checksums
+        run: cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*.tar.gz
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes=$(awk -v v="${TAG#v}" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md)
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Ferrum ${TAG#v}" --notes "$notes" --verify-tag
+          gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS --clobber
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ env.TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }}
+      - id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
