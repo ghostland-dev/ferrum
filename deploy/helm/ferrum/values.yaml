@@ -1,0 +1,59 @@
+replicaCount: 3
+
+image:
+  repository: ghcr.io/ghostland-dev/ferrum
+  tag: ""            # defaults to the chart's appVersion
+  pullPolicy: IfNotPresent
+
+# AI backends, reloaded live when changed (helm upgrade updates the ConfigMap in place).
+backends:
+  - http://vllm:8000
+
+# Extra environment variables, see docs/CONFIGURATION.md
+env:
+  LB_STRATEGY: least_conn
+  HEALTH_CHECK_INTERVAL_SECS: "5"
+  HEALTH_CHECK_PATH: /
+  TRUST_PROXY: "true"
+  LOG_FORMAT: json
+  RATE_LIMIT_RPS: "20"
+
+keys:
+  # Name of an existing Secret with the entries `keys` (API_KEYS_FILE content),
+  # `admin-keys` and optionally `redis-url`. Recommended for production.
+  existingSecret: ""
+  # Used only when existingSecret is empty. Prefer sha256: hashes (ferrum hash-key).
+  file: ""
+  adminKeys: ""
+  redisUrl: ""
+
+drain:
+  drainSeconds: 10
+  shutdownTimeoutSeconds: 60
+
+service:
+  type: ClusterIP
+  port: 80
+
+resources:
+  requests: { cpu: 100m, memory: 64Mi }
+  limits: { memory: 256Mi }
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+
+autoscaling:
+  enabled: false
+  minReplicas: 3
+  maxReplicas: 12
+  targetCPUUtilizationPercentage: 70
+
+serviceMonitor:
+  enabled: false   # requires the Prometheus Operator CRDs
+  interval: 30s
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

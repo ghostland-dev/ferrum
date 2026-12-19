@@ -1,0 +1,19 @@
+{{- if .Values.serviceMonitor.enabled }}
+# Prometheus needs an admin key: create a Secret with it and reference it below,
+# or scrape with a static config (docs/OBSERVABILITY.md).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "ferrum.fullname" . }}
+  labels: {{- include "ferrum.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {{- include "ferrum.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.serviceMonitor.interval }}
+      authorization:
+        type: Bearer
+        credentials: { name: {{ include "ferrum.secretName" . }}, key: admin-keys }
+{{- end }}

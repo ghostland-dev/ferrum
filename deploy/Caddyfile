@@ -1,8 +1,9 @@
-# Automatic HTTPS in front of Ferrum (run it with BIND=127.0.0.1:8080 TRUST_PROXY=true)
+# Automatic HTTPS in front of Ferrum.
+# Run Ferrum with BIND=127.0.0.1:8080 TRUST_PROXY=true. Ferrum already compresses
+# static files, and compressing token streams here would delay them, so no `encode`.
 ai.example.com {
-	encode zstd gzip
 	reverse_proxy 127.0.0.1:8080 {
-		flush_interval -1      # no buffering: tokens are sent as they arrive
+		flush_interval -1
 		transport http {
 			response_header_timeout 300s
 		}

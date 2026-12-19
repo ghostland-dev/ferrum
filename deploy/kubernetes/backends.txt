@@ -1,0 +1,3 @@
+# One backend per line. Ferrum reloads this list live when the ConfigMap changes.
+http://vllm-0.vllm:8000
+http://vllm-1.vllm:8000

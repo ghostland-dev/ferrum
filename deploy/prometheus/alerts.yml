@@ -1,0 +1,70 @@
+# Prometheus alerting rules for Ferrum. Load with `rule_files: [alerts.yml]`.
+# Check with: promtool check rules deploy/prometheus/alerts.yml
+groups:
+  - name: ferrum
+    rules:
+      - alert: FerrumInstanceDown
+        expr: up{job="ferrum"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Ferrum instance {{ $labels.instance }} is not answering scrapes"
+
+      - alert: FerrumNoBackendAvailable
+        expr: max by (instance) (ferrum_backend_up) == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "No AI backend available from {{ $labels.instance }}"
+          description: "Every request to /v1 fails with 502. Check the backends and HEALTH_CHECK_PATH."
+
+      - alert: FerrumBackendDown
+        expr: ferrum_backend_up == 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Backend {{ $labels.backend }} unavailable for 5 minutes"
+
+      - alert: FerrumHighUpstreamErrorRate
+        expr: |
+          sum by (instance) (rate(ferrum_backend_errors_total[5m]))
+            / clamp_min(sum by (instance) (rate(ferrum_proxied_total[5m])), 1) > 0.05
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "More than 5% of AI requests fail on {{ $labels.instance }}"
+
+      - alert: FerrumSlowFirstByte
+        expr: |
+          histogram_quantile(0.95, sum by (le, backend) (rate(ferrum_backend_ttfb_seconds_bucket[5m]))) > 10
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "p95 time to first byte above 10 s on {{ $labels.backend }}"
+
+      - alert: FerrumHeavyRateLimiting
+        expr: sum by (instance) (rate(ferrum_rate_limited_total[5m])) > 5
+        for: 10m
+        labels: { severity: info }
+        annotations:
+          summary: "Many requests rejected by rate limits on {{ $labels.instance }}"
+
+      - alert: FerrumRedisErrors
+        expr: increase(ferrum_redis_errors_total[5m]) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Redis unreachable from {{ $labels.instance }}: limits are local only (or 503 if fail-closed)"
+
+      - alert: FerrumConfigReloadFailed
+        expr: increase(ferrum_config_reload_errors_total[15m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "A keys, backend or certificate file was refused on {{ $labels.instance }}; the previous version is still active"
+
+      - alert: FerrumConcurrencySaturated
+        expr: ferrum_in_flight_requests / 1024 > 0.9
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} is close to MAX_CONCURRENCY (adjust 1024 if you changed it)"

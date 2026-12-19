@@ -1,0 +1,10 @@
+Ferrum {{ .Chart.AppVersion }} is deployed as {{ include "ferrum.fullname" . }} ({{ .Values.replicaCount }} replicas).
+
+  kubectl port-forward svc/{{ include "ferrum.fullname" . }} 8080:{{ .Values.service.port }}
+  curl http://localhost:8080/readyz
+
+Backends: {{ join ", " .Values.backends }}
+Change them with `helm upgrade`; running pods reload the list without restarting.
+{{- if not .Values.keys.redisUrl }}{{ if not .Values.keys.existingSecret }}
+Rate limits are per pod. Set keys.redisUrl to share them across the cluster.
+{{- end }}{{ end }}

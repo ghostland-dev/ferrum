@@ -1,0 +1,17 @@
+# kubectl apply -k deploy/kubernetes
+# Edit backends.txt and create the keys secret first (see secret.example.yaml).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs: { app.kubernetes.io/name: ferrum }
+    includeSelectors: true
+resources:
+  - deployment.yaml
+  - service.yaml
+  - pdb.yaml
+  - hpa.yaml
+configMapGenerator:
+  - name: ferrum-backends
+    files: [backends.txt]
+generatorOptions:
+  disableNameSuffixHash: true

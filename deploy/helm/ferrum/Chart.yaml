@@ -1,0 +1,9 @@
+apiVersion: v2
+name: ferrum
+description: Rust web server with a built-in AI inference gateway (streaming proxy, failover, API keys, rate limiting, metrics)
+type: application
+version: 0.3.0
+appVersion: "0.3.0"
+home: https://ghostland-dev.github.io/ferrum/
+sources: [https://github.com/ghostland-dev/ferrum]
+keywords: [ai-gateway, llm, reverse-proxy, vllm, ollama]

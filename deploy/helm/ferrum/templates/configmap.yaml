@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ferrum.fullname" . }}-backends
+  labels: {{- include "ferrum.labels" . | nindent 4 }}
+data:
+  backends.txt: |
+    {{- range .Values.backends }}
+    {{ . }}
+    {{- end }}

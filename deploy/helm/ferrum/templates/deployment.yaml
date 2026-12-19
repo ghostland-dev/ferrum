@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ferrum.fullname" . }}
+  labels: {{- include "ferrum.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels: {{- include "ferrum.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ferrum.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      terminationGracePeriodSeconds: {{ add .Values.drain.drainSeconds .Values.drain.shutdownTimeoutSeconds 5 }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {{- include "ferrum.selectorLabels" . | nindent 14 }}
+      containers:
+        - name: ferrum
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports: [{ name: http, containerPort: 8080 }]
+          env:
+            - { name: UPSTREAM_URLS_FILE, value: /etc/ferrum/backends/backends.txt }
+            - { name: API_KEYS_FILE, value: /etc/ferrum/keys/keys }
+            - { name: DRAIN_SECS, value: {{ .Values.drain.drainSeconds | quote }} }
+            - { name: SHUTDOWN_TIMEOUT_SECS, value: {{ .Values.drain.shutdownTimeoutSeconds | quote }} }
+            - name: ADMIN_KEYS
+              valueFrom: { secretKeyRef: { name: {{ include "ferrum.secretName" . }}, key: admin-keys, optional: true } }
+            - name: REDIS_URL
+              valueFrom: { secretKeyRef: { name: {{ include "ferrum.secretName" . }}, key: redis-url, optional: true } }
+            {{- range $k, $v := .Values.env }}
+            - { name: {{ $k }}, value: {{ $v | quote }} }
+            {{- end }}
+          volumeMounts:
+            - { name: keys, mountPath: /etc/ferrum/keys, readOnly: true }
+            - { name: backends, mountPath: /etc/ferrum/backends, readOnly: true }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 3
+            failureThreshold: 2
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+      volumes:
+        - name: keys
+          secret: { secretName: {{ include "ferrum.secretName" . }}, items: [{ key: keys, path: keys }] }
+        - name: backends
+          configMap: { name: {{ include "ferrum.fullname" . }}-backends }
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
