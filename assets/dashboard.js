@@ -35,9 +35,11 @@
   }
 
   function render(d) {
-    for (const f of ["requests", "in_flight", "active_streams", "proxied", "failovers", "upstream_errors", "rate_limited", "unauthorized", "cache_hits"]) {
-      $(f).textContent = Number(d[f]).toLocaleString();
+    for (const f of ["requests", "in_flight", "active_streams", "proxied", "failovers", "upstream_errors", "rate_limited", "unauthorized", "cache_hits", "prompt_tokens", "completion_tokens"]) {
+      $(f).textContent = Number(d[f] || 0).toLocaleString();
     }
+    const n = (v) => Number(v || 0).toLocaleString();
+    const tok = (o) => (o.prompt_tokens || o.completion_tokens ? `, ${n(o.prompt_tokens)} prompt and ${n(o.completion_tokens)} completion tokens` : "");
     $("uptime").textContent = fmtUptime(d.uptime_secs);
     if (last !== null) {
       const dt = Math.max(1, d.uptime_secs - last.t);
@@ -61,9 +63,25 @@
       url.textContent = b.url;
       const st = document.createElement("span");
       st.className = "st";
-      st.textContent = `${b.up ? "available" : "paused"}, ${b.active} active, ${Number(b.requests).toLocaleString()} requests, ${Number(b.errors).toLocaleString()} errors, first byte p95 ${ms(b.ttfb_p95)}`;
+      st.textContent = `${b.up ? "available" : "paused"}, ${b.active} active, ${Number(b.requests).toLocaleString()} requests, ${Number(b.errors).toLocaleString()} errors, first byte p95 ${ms(b.ttfb_p95)}${tok(b)}`;
       row.append(dot, url, st);
       box.appendChild(row);
+    }
+    const routes = d.routes || [];
+    $("routes-box").hidden = routes.length < 2;
+    const rb = $("routes");
+    while (rb.firstChild) rb.removeChild(rb.firstChild);
+    for (const r of routes) {
+      const row = document.createElement("div");
+      row.className = "be";
+      const name = document.createElement("span");
+      name.className = "url";
+      name.textContent = r.name === "default" ? "default (UPSTREAM_URLS)" : r.name;
+      const st = document.createElement("span");
+      st.className = "st";
+      st.textContent = `${n(r.requests)} requests${tok(r)}, to ${r.backends.join(", ")}`;
+      row.append(name, st);
+      rb.appendChild(row);
     }
     const kb = $("keys");
     if (d.keys && d.keys.length) {
@@ -76,12 +94,12 @@
         name.textContent = k.name;
         const st = document.createElement("span");
         st.className = "st";
-        st.textContent = `${Number(k.requests).toLocaleString()} requests, ${Number(k.rate_limited).toLocaleString()} over quota`;
+        st.textContent = `${n(k.requests)} requests, ${n(k.rate_limited)} over quota${tok(k)}`;
         row.append(name, st);
         kb.appendChild(row);
       }
     }
-    $("meta").textContent = `Version ${d.version}, instance ${d.instance}, rate limits ${d.shared_limits ? "shared through Redis" : "local to this instance"}${d.draining ? ", draining" : ""}.`;
+    $("meta").textContent = `Version ${d.version}, instance ${d.instance}, rate limits ${d.shared_limits ? "shared through Redis" : "local to this instance"}, tracing ${d.tracing ? "on" : "off"}${d.draining ? ", draining" : ""}.`;
   }
 
   async function tick() {

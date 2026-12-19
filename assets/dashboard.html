@@ -51,11 +51,17 @@ h2{font-size:14px;color:var(--mute);text-transform:uppercase;letter-spacing:.06e
     <div class="card"><div class="k">Rate limited (429)</div><div class="v" id="rate_limited">-</div></div>
     <div class="card"><div class="k">Unauthorized (401)</div><div class="v" id="unauthorized">-</div></div>
     <div class="card"><div class="k">Cache hits</div><div class="v" id="cache_hits">-</div></div>
+    <div class="card"><div class="k">Prompt tokens</div><div class="v" id="prompt_tokens">-</div></div>
+    <div class="card"><div class="k">Completion tokens</div><div class="v" id="completion_tokens">-</div></div>
   </div>
   <h2>Throughput</h2>
   <div class="spark"><svg id="spark" viewBox="0 0 300 90" preserveAspectRatio="none"></svg></div>
   <h2>AI backends</h2>
   <div id="backends"></div>
+  <div id="routes-box" hidden>
+    <h2>Model routes</h2>
+    <div id="routes"></div>
+  </div>
   <h2>API keys</h2>
   <div id="keys"><p class="empty">No named key yet.</p></div>
   <p id="meta"></p>
