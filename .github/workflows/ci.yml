@@ -32,6 +32,8 @@ jobs:
           REQUIRE_REDIS: "1"
       - name: Automatic certificates against Pebble
         run: ./scripts/acme-test.sh
+      - name: OpenTelemetry export against the collector
+        run: ./scripts/otel-test.sh
 
   msrv:
     runs-on: ubuntu-latest

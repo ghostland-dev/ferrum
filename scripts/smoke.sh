@@ -142,7 +142,7 @@ check "stream usage counted for the key (+11 prompt, +3 completion)" '[ $((P1-P0
 curl -s -H "Authorization: Bearer $BOB_KEY" -X POST $URL/v1/json -d '{"q":"usage"}' > /dev/null; sleep 0.3
 check "JSON usage counted (+7 prompt, +5 completion)" '[ $(( $(mval '"'"'ferrum_key_prompt_tokens_total{key="bob"}'"'"') - P1 )) -eq 7 ] && [ $(( $(mval '"'"'ferrum_key_completion_tokens_total{key="bob"}'"'"') - C1 )) -eq 5 ]'
 check "tokens per backend and per route" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $URL/metrics | grep -q "^ferrum_backend_prompt_tokens_total{backend=\"http://127.0.0.1:1910[12]\"} [1-9]" && curl -s -H "Authorization: Bearer $ADMIN_KEY" $URL/metrics | grep -q "^ferrum_route_completion_tokens_total{route=\"default\"} [1-9]"'
-check "stats report tokens per key" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $URL/_ferrum/stats | grep -q "\"name\":\"bob\",\"requests\":[0-9]*,\"rate_limited\":0,\"prompt_tokens\":[1-9]"'
+check "stats report tokens per key" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $URL/_ferrum/stats | grep -q "\"name\":\"bob\",\"requests\":[0-9]*,\"rate_limited\":0,\"budget_exceeded\":0,\"prompt_tokens\":[1-9]"'
 
 echo "Logs"
 check "access log is JSON with request id and key name" 'grep "\"request_id\"" "$TMP/main.log" | grep -q "\"key\":\"bob\""'
@@ -205,6 +205,25 @@ wait_up http://127.0.0.1:18085
 check "strict routes: unknown model → 404 model_not_found" '[ "$(code -H "Authorization: Bearer $USER_KEY" -X POST http://127.0.0.1:18085/v1/chat -d "{\"model\":\"gpt-x\"}")" = 404 ] && curl -s -H "Authorization: Bearer $USER_KEY" -X POST http://127.0.0.1:18085/v1/chat -d "{\"model\":\"gpt-x\"}" | grep -q model_not_found'
 check "strict routes: known model still served" 'curl -s -H "Authorization: Bearer $USER_KEY" -X POST http://127.0.0.1:18085/v1/chat -d "{\"model\":\"big-1\"}" | grep -q "data: B"'
 
+echo "Token budgets"
+CAP_KEY=smoke-capped-key-0001; FREE_KEY=smoke-free-key-00001
+printf 'capped %s tokens=20/day\nfree %s tokens=none\nother smoke-other-key-0001\nops %s role=admin\n' $CAP_KEY $FREE_KEY $ADMIN_KEY > "$TMP/budget-keys"
+env -i PATH="$PATH" BIND=127.0.0.1:18086 API_KEYS_FILE="$TMP/budget-keys" KEY_TOKEN_BUDGET=1k/day \
+  UPSTREAM_URLS=http://127.0.0.1:19101 "$BIN" > "$TMP/budget.log" 2>&1 & PIDS+=($!)
+BU=http://127.0.0.1:18086
+wait_up $BU
+chat() { curl -s -o /dev/null -D - --max-time 5 -H "Authorization: Bearer $2" -X POST "$1/v1/chat" -d '{}'; }
+H1=$(chat $BU $CAP_KEY); sleep 0.2; H2=$(chat $BU $CAP_KEY); sleep 0.2; H3=$(chat $BU $CAP_KEY)
+check "budget headers on every answer" 'echo "$H1" | grep -qi "^x-ratelimit-limit-tokens: 20" && echo "$H1" | grep -qi "^x-ratelimit-reset-tokens: [0-9]*s"'
+check "remaining tokens go down (20 then 6)" 'echo "$H1" | grep -qi "^x-ratelimit-remaining-tokens: 20" && echo "$H2" | grep -qi "^x-ratelimit-remaining-tokens: 6"'
+check "budget used up: 429, scope tokens, Retry-After until the window ends" 'echo "$H3" | grep -q "^HTTP/1.1 429" && echo "$H3" | grep -qi "^x-ratelimit-scope: tokens" && echo "$H3" | grep -qi "^retry-after: [0-9]"'
+check "OpenAI-style error code token_budget_exceeded" 'curl -s -H "Authorization: Bearer $CAP_KEY" -X POST $BU/v1/chat -d "{}" | grep -q "\"code\":\"token_budget_exceeded\""'
+check "tokens=none: no budget for that key" '[ "$(code -H "Authorization: Bearer $FREE_KEY" -X POST $BU/v1/chat -d "{}")" = 200 ] && ! chat $BU $FREE_KEY | grep -qi x-ratelimit-limit-tokens'
+check "KEY_TOKEN_BUDGET applies to keys without tokens=" 'chat $BU smoke-other-key-0001 | grep -qi "^x-ratelimit-limit-tokens: 1000"'
+check "refusals counted per key" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $BU/metrics | grep -q "^ferrum_key_token_budget_exceeded_total{key=\"capped\"} 2"'
+check "/_ferrum/usage shows the budget window" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $BU/_ferrum/usage | grep -q "\"name\":\"capped\",\"prompt_tokens\":22,\"completion_tokens\":6,\"budget\":{\"tokens\":20,\"period\":\"day\",\"used\":28,\"remaining\":0"'
+check "/_ferrum/usage needs an admin key" '[ "$(code -H "Authorization: Bearer $FREE_KEY" $BU/_ferrum/usage)" = 403 ]'
+
 if command -v redis-server >/dev/null; then
   echo "Cluster: limits shared through Redis"
   redis-server --port 16379 --save "" --appendonly no --daemonize no > "$TMP/redis.log" 2>&1 & R=$!; PIDS+=($R)
@@ -219,6 +238,17 @@ if command -v redis-server >/dev/null; then
   OKS=$(for i in $(seq 10); do for p in 18091 18092; do code -H "Authorization: Bearer $USER_KEY" http://127.0.0.1:$p/v1/x; echo; done; done | grep -c 200)
   check "2 instances × 10 requests at 5 req/s shared → at most 5 accepted (got $OKS)" '[ "$OKS" -le 5 ] && [ "$OKS" -ge 1 ]'
   check "stats report shared limits" 'curl -s -H "Authorization: Bearer $USER_KEY" http://127.0.0.1:18091/_ferrum/stats | grep -q "\"shared_limits\":true"'
+  for p in 18093 18094; do
+    env -i PATH="$PATH" BIND=127.0.0.1:$p API_KEYS_FILE="$TMP/budget-keys" UPSTREAM_URLS=http://127.0.0.1:19102 \
+      REDIS_URL=redis://127.0.0.1:16379 REDIS_PREFIX=budget: "$BIN" > "$TMP/rb$p.log" 2>&1 & PIDS+=($!)
+  done
+  wait_up http://127.0.0.1:18093; wait_up http://127.0.0.1:18094; sleep 1
+  chat http://127.0.0.1:18093 $CAP_KEY > /dev/null; sleep 0.4
+  check "token budget shared: the second instance sees the first one's tokens" 'chat http://127.0.0.1:18094 $CAP_KEY | grep -qi "^x-ratelimit-remaining-tokens: 6"'
+  sleep 0.4
+  check "budget used up on one instance is used up on the other" 'chat http://127.0.0.1:18093 $CAP_KEY | grep -q "^HTTP/1.1 429"'
+  check "/_ferrum/usage adds up the whole cluster" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" http://127.0.0.1:18093/_ferrum/usage | grep -q "\"scope\":\"cluster\",\"keys\":\[{\"name\":\"capped\",\"prompt_tokens\":22,\"completion_tokens\":6"'
+  check "usage kept in Redis under the prefix" '[ "$(redis-cli -p 16379 hget budget:usage:capped prompt)" = 22 ]'
   kill $R; sleep 1.1
   check "Redis down: requests still served (fail open)" '[ "$(code -H "Authorization: Bearer $USER_KEY" http://127.0.0.1:18091/v1/x)" = 200 ]'
   check "Redis errors counted" 'curl -s -H "Authorization: Bearer $USER_KEY" http://127.0.0.1:18091/metrics | grep -q "^ferrum_redis_errors_total [1-9]"'
