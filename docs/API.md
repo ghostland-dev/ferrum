@@ -1,30 +1,37 @@
 # HTTP API reference
 
 Ferrum exposes four groups of routes: the AI gateway (`/v1/*`), admin endpoints, health probes and your static site.
-Every response, whatever the route, carries the [security headers](#headers-added-to-every-response) and an `x-request-id`.
+Every response carries the [security headers](#headers-added-to-every-response) and an `x-request-id`.
 
-| Route | Methods | Auth | Rate limited | Purpose |
+| Route | Methods | Who can call it | Rate limited | Purpose |
 |---|---|---|---|---|
-| [`/v1/*`](#v1-ai-gateway) | any | API key | yes | Proxy to the AI backends |
-| [`/healthz`](#healthz) | GET | — | no | Liveness |
-| [`/readyz`](#readyz) | GET | — | no | Readiness |
-| [`/metrics`](#metrics) | GET | API key | no | Prometheus metrics |
-| [`/_ferrum/stats`](#_ferrumstats) | GET | API key | no | JSON statistics |
-| [`/_ferrum`](#_ferrum) | GET | — | no | Dashboard page and its assets |
-| [`/*`](#static-files) | GET, HEAD | — | no | Files from `PUBLIC_DIR` |
+| [`/v1/*`](#v1-ai-gateway) | any | user keys | yes | Proxy to the AI backends |
+| [`/healthz`](#healthz) | GET | anyone | no | Liveness |
+| [`/readyz`](#readyz) | GET | anyone | no | Readiness |
+| [`/metrics`](#metrics) | GET | admin keys (user keys when no admin key exists) | no | Prometheus metrics |
+| [`/_ferrum/stats`](#_ferrumstats) | GET | same as `/metrics` | no | JSON statistics |
+| [`/_ferrum`](#_ferrum) | GET | anyone (the page holds no data) | no | Dashboard, unless `DASHBOARD=false` |
+| [`/*`](#static-files) | GET, HEAD | anyone | no | Files from `PUBLIC_DIR` |
 
 ## Authentication
 
-When `API_KEYS` is set, protected routes need:
+Send the key in either header:
 
 ```
-Authorization: Bearer <one of API_KEYS>
+Authorization: Bearer <key>
+x-api-key: <key>
 ```
 
-* The scheme is case-sensitive and must be `Bearer ` followed by the key.
-* The token is compared against **every** configured key in constant time (`subtle::ConstantTimeEq`), without stopping at the first match.
-* On failure Ferrum answers `401` with `WWW-Authenticate: Bearer` and the body `unauthorized`, and increments `ferrum_unauthorized_total`.
-* When `API_KEYS` is empty, no key is required and a warning is logged at start-up.
+The second form helps with SDKs that only know `x-api-key`.
+
+* Keys are stored as SHA-256 digests. The presented key is hashed, then compared with **every** stored digest in
+  constant time (`subtle`), so response timing reveals nothing about the keys.
+* Missing or unknown key: `401`, `WWW-Authenticate: Bearer`, body `unauthorized`, `ferrum_unauthorized_total` increases.
+* Admin key on `/v1/*`: `403 forbidden: admin keys cannot call /v1`.
+* User key on `/metrics` or `/_ferrum/stats` while an admin key exists: `403 forbidden: an admin key is required`.
+* No key configured at all: `401` on protected routes, unless `ALLOW_ANONYMOUS=true`.
+
+See [Configuration](CONFIGURATION.md#access-control) for `API_KEYS`, `ADMIN_KEYS` and the keys file.
 
 ## `/v1/*`: AI gateway
 
@@ -34,48 +41,55 @@ Any method and any path under `/v1/` is forwarded to a backend, path and query s
 POST /v1/chat/completions?x=1  →  POST {backend}/v1/chat/completions?x=1
 ```
 
-This makes Ferrum compatible with any backend that speaks an OpenAI-style API: Ollama, vLLM, llama.cpp server, TGI, LocalAI, LM Studio and others.
+This works with any backend that speaks an OpenAI-style API: Ollama, vLLM, llama.cpp server, TGI, LocalAI,
+LM Studio, SGLang and others.
 
 ### Processing order
 
-1. **Timeout**: 300 s until the backend's response headers arrive (see [Timeouts](#timeouts)).
-2. **Authentication** (above).
-3. **Rate limit**: token bucket per client IP, `RATE_LIMIT_RPS` per second with a burst of the same size. Over the limit: `429`, `Retry-After: 1`, body `rate limited`.
-4. **Body**: read into memory, up to `MAX_BODY_BYTES`. Larger: `413`, body `payload too large`.
-5. **Backend selection and failover** (see [Architecture](ARCHITECTURE.md#life-of-an-ai-request)).
-6. **Streaming** of the response.
+1. **CORS** preflight answered here when `CORS_ALLOWED_ORIGINS` is set (no key needed for `OPTIONS`).
+2. **Timeout**: `REQUEST_TIMEOUT_SECS` (300 s) until the backend's response headers.
+3. **Authentication** (above).
+4. **Per-key quota**, if the key has one: `429` with `Retry-After: 60` and `x-ratelimit-scope: key`.
+5. **Per-IP rate limit**: `429` with `Retry-After: 1` and `x-ratelimit-scope: ip`.
+6. **Body** read into memory, up to `MAX_BODY_BYTES`, so it can be replayed on failover.
+7. **Cache** lookup when `CACHE_TTL_SECS` is set.
+8. **Backend selection and failover** (see [Architecture](ARCHITECTURE.md#life-of-an-ai-request)).
+9. **Streaming** of the response.
 
 ### What is forwarded
 
 | Direction | Forwarded | Never forwarded |
 |---|---|---|
-| Client → backend | method, path, query, body, `Content-Type`, `Accept`, `Authorization: Bearer $UPSTREAM_API_KEY` if set | the client's `Authorization`, cookies, `X-Forwarded-*`, every other header |
-| Backend → client | status code, body (streamed), `Content-Type`, `Cache-Control` | every other header |
+| Client to backend | method, path, query, body, `Content-Type`, `Accept`, `x-request-id`, `Authorization: Bearer $UPSTREAM_API_KEY` when set | the client's `Authorization` and `x-api-key`, cookies, `X-Forwarded-*`, every other header |
+| Backend to client | status code, body (streamed), `Content-Type`, `Cache-Control` | every other header |
 
-Ferrum adds `x-accel-buffering: no` to every proxied response so that nginx and similar proxies don't buffer it.
-`GET` and `HEAD` requests are sent without a body.
+Ferrum adds `x-accel-buffering: no` so nginx and similar proxies don't buffer the response, and
+`x-ferrum-cache: hit` or `miss` when the cache is on. `GET` and `HEAD` requests are sent without a body.
 
 ### Status codes
 
-| Code | Source | Body |
+| Code | Cause | Body |
 |---|---|---|
 | any | the backend's own answer, passed through | backend body |
-| `401` | missing or wrong API key | `unauthorized` |
-| `408` | no response headers within 300 s | empty |
+| `401` | missing or unknown key | `unauthorized` |
+| `403` | key with the wrong role | `forbidden: …` |
+| `408` | no response headers within `REQUEST_TIMEOUT_SECS` | empty |
 | `413` | body larger than `MAX_BODY_BYTES` | `payload too large` or `length limit exceeded` |
-| `429` | rate limit exceeded | `rate limited` |
-| `502` | every backend failed to connect | `upstream unavailable` |
-| `502/503/504` | returned by the **last** candidate backend | backend body |
-| `503` | `MAX_CONCURRENCY` reached (load shedding) | empty |
+| `429` | per-key quota or per-IP limit (see `x-ratelimit-scope`) | `rate limited…` |
+| `502` | no backend could be reached | `upstream unavailable` |
+| `502`, `503`, `504` | returned by the **last** backend tried | backend body |
+| `503` | `MAX_CONCURRENCY` reached, or Redis down with `REDIS_FAIL_OPEN=false` | empty or `rate limiter unavailable` |
 
-A `502`, `503` or `504` from a backend that is *not* the last candidate never reaches the client: Ferrum pauses that backend and tries the next one.
+A `502`, `503` or `504` from a backend that is not the last candidate never reaches the client: Ferrum pauses that
+backend and tries the next one.
 
 ### Streaming
 
-The response body is relayed chunk by chunk as the backend produces it. Ferrum never waits for the full answer,
-and server-sent events (`text/event-stream`) are **not compressed**, so each token is flushed immediately.
-Failover only happens before the response starts; if a backend dies in the middle of a stream, the client's connection ends and
-the request is not replayed (the client already received part of the answer).
+The response body is relayed chunk by chunk as the backend produces it. Server-sent events (`text/event-stream`) are
+never compressed and never cached, so each token is flushed immediately. Failover only happens before the response
+starts. If a backend dies in the middle of a stream, the client's connection ends and the request is not replayed,
+because the client already received part of the answer. Ferrum never cuts a stream on its own; only
+`UPSTREAM_READ_TIMEOUT_SECS` of silence from the backend ends it.
 
 ### Example
 
@@ -88,92 +102,96 @@ curl -N http://localhost:8080/v1/chat/completions \
 
 ## `/healthz`
 
-Always `200 ok` while the process is serving requests. Use it as a liveness probe. It never contacts the backends.
-`ferrum --healthcheck` calls this route over `127.0.0.1:<BIND port>` and exits with `0` or `1`.
+Always `200 ok` while the process serves requests. It never contacts the backends. Use it for liveness.
+`ferrum --healthcheck` calls it locally and exits with `0` or `1`.
 
 ## `/readyz`
 
-Sends `GET {backend}` (the base URL) to each backend in order, with a 2 s timeout, and returns:
+| Situation | Answer |
+|---|---|
+| The instance is draining after `SIGTERM` | `503 draining` |
+| Active health checks on, at least one backend healthy | `200 ready` |
+| Active health checks on, no backend healthy | `503 no backend available` |
+| Health checks off: one backend answers `GET {backend}` within `HEALTH_CHECK_TIMEOUT_SECS` | `200 ready` |
+| Health checks off: none answers | `503 no backend reachable` |
 
-* `200` as soon as one backend returns **any** HTTP response (even a 404: the server is up);
-* `503` if none answered.
-
-Use it as a readiness probe so traffic only arrives once a model server is reachable.
+Any HTTP status from a backend counts as reachable in the last two cases. Use `/readyz` for readiness probes.
 
 ## `/metrics`
 
-Prometheus text format (`text/plain; version=0.0.4`). Requires the API key. See [Observability](OBSERVABILITY.md) for the list of metrics.
+Prometheus text format (`text/plain; version=0.0.4`). See [Observability](OBSERVABILITY.md) for every metric.
 
 ## `/_ferrum/stats`
 
-The same counters as JSON. Requires the API key. Sent with `Cache-Control: no-store`.
+The same data as JSON, sent with `Cache-Control: no-store`:
 
 ```json
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
+  "instance": "a1b2c3",
   "uptime_secs": 3600,
+  "draining": false,
   "requests": 1042,
   "in_flight": 2,
+  "active_streams": 5,
   "proxied": 880,
   "upstream_errors": 3,
   "failovers": 3,
   "rate_limited": 12,
   "unauthorized": 5,
+  "cache_hits": 40,
+  "cache_misses": 61,
+  "shared_limits": true,
   "backends": [
-    { "url": "http://gpu1:8000", "up": false },
-    { "url": "http://gpu2:8000", "up": true }
+    { "url": "http://gpu1:8000", "up": false, "active": 0, "requests": 410, "errors": 3, "ttfb_p50": 0.25, "ttfb_p95": 1 },
+    { "url": "http://gpu2:8000", "up": true, "active": 5, "requests": 470, "errors": 0, "ttfb_p50": 0.25, "ttfb_p95": 0.5 }
+  ],
+  "keys": [
+    { "name": "alice", "requests": 300, "rate_limited": 2 }
   ]
 }
 ```
 
-`up` is `false` while a backend is paused after a failure.
+`ttfb_p50` and `ttfb_p95` are seconds until the backend's response headers, rounded up to the histogram bucket.
+They are `null` before the first request.
 
 ## `/_ferrum`
 
-The dashboard page. It is public but contains no data: the page asks for a key and then polls `/_ferrum/stats` every 2 s.
-The key stays in the tab's `sessionStorage`.
-
-Assets embedded in the binary (cached for one hour):
-
-| Path | Type |
-|---|---|
-| `/_ferrum/dashboard.js` | `text/javascript` |
-| `/_ferrum/logo.svg` | `image/svg+xml` |
-| `/_ferrum/logo-wordmark.svg` | `image/svg+xml` |
+The dashboard page. It contains no data: you paste a key in the page and it polls `/_ferrum/stats` every 2 seconds.
+The key stays in the tab's `sessionStorage`. Its assets are embedded in the binary and cached for one hour:
+`/_ferrum/dashboard.js`, `/_ferrum/logo.svg`, `/_ferrum/logo-wordmark.svg`.
 
 ## Static files
 
 Every other path is served from `PUBLIC_DIR`:
 
 * If `file.br` or `file.gz` exists next to `file` and the client accepts it, the precompressed file is sent.
-* Otherwise text responses are compressed on the fly (zstd, brotli, gzip or deflate, depending on `Accept-Encoding`).
-* Conditional requests use `Last-Modified` / `If-Modified-Since` (no `ETag`), and `Range` requests are supported.
+* Otherwise text responses are compressed on the fly (zstd, brotli, gzip or deflate, following `Accept-Encoding`).
+* Conditional requests use `Last-Modified` and `If-Modified-Since` (no `ETag`), and `Range` requests are supported.
 * Methods other than `GET` and `HEAD` get `405 Method Not Allowed`.
-* Unknown paths return `PUBLIC_DIR/index.html` so client-side routers (React Router, Vue Router…) work.
+* Unknown paths return `PUBLIC_DIR/index.html`, so client-side routers work.
 
 ## Headers added to every response
 
 | Header | Value |
 |---|---|
-| `Content-Security-Policy` | `default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'` |
-| `Strict-Transport-Security` | `max-age=63072000; includeSubDomains` |
+| `Content-Security-Policy` | `CONTENT_SECURITY_POLICY`, strict by default |
+| `Strict-Transport-Security` | `max-age=HSTS_MAX_AGE; includeSubDomains` (2 years by default) |
 | `X-Frame-Options` | `DENY` |
 | `X-Content-Type-Options` | `nosniff` |
 | `Referrer-Policy` | `no-referrer` |
 | `Cross-Origin-Opener-Policy` | `same-origin` |
 | `Permissions-Policy` | `camera=(), microphone=(), geolocation=()` |
-| `x-request-id` | `<ms since start, hex>-<counter, hex>`, e.g. `1a2b3c-2f` |
-
-The CSP also applies to your static site. If it loads scripts, fonts or images from other origins, change the policy in `src/main.rs` (`security_headers`).
+| `x-request-id` | The incoming id when `TRUST_PROXY=true` and it is valid (up to 128 characters among letters, digits, `-_.:`), otherwise `<instance>-<ms>-<counter>` in hexadecimal |
 
 ## Timeouts
 
-| What | Limit | Configurable |
+| What | Default | Variable |
 |---|---|---|
-| `/v1/*` until response headers | 300 s, then `408` | in code |
-| Connecting to a backend | 5 s, then failover | in code |
-| Readiness check per backend | 2 s | in code |
-| Idle backend connections kept in the pool | 60 s | in code |
-| Streamed response body | **no limit** from Ferrum | — |
-
-Long generations are not cut: once headers are received, the body can stream for as long as the backend keeps sending.
+| `/v1/*` until response headers | 300 s, then `408` | `REQUEST_TIMEOUT_SECS` |
+| Connecting to a backend | 5 s, then failover | `UPSTREAM_CONNECT_TIMEOUT_SECS` |
+| Silence between two chunks of a response | 300 s | `UPSTREAM_READ_TIMEOUT_SECS` |
+| One health check or readiness probe | 2 s | `HEALTH_CHECK_TIMEOUT_SECS` |
+| Redis operation | 250 ms, then fallback | fixed |
+| Idle connections to backends kept in the pool | 60 s | fixed |
+| Requests in progress at shutdown | 30 s | `SHUTDOWN_TIMEOUT_SECS` |

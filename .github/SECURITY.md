@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| 0.2.x | ✅ |
-| < 0.2 | ❌ |
+| 0.3.x | ✅ |
+| < 0.3 | ❌ |
 
 ## Reporting a vulnerability
 
@@ -17,5 +17,7 @@ steps to reproduce it.
 
 You should get a first answer within a week. Once a fix is released, the advisory is published with credit
 to the reporter, unless you prefer to stay anonymous.
+
+Security fixes are released as new patch versions and announced in the release notes.
 
 For the threat model and hardening checklist, see [docs/SECURITY.md](../docs/SECURITY.md).

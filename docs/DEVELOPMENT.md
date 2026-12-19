@@ -2,108 +2,123 @@
 
 ## Requirements
 
-* Rust **1.88 or newer** (`rustup update stable`). The minimum comes from the locked dependencies and is declared as `rust-version` in `Cargo.toml`.
-* For the end-to-end test: `bash`, `curl` and `python3`.
-* No C toolchain beyond what Rust needs: TLS to backends uses rustls, not OpenSSL.
+* Rust **1.88 or newer** (`rustup update stable`), declared as `rust-version` in `Cargo.toml`.
+* A C compiler (`gcc` or `clang`), used once to build the aws-lc cryptography library that rustls relies on.
+* For the end-to-end tests: `bash`, `curl`, `python3` and `openssl`. `redis-server` is optional; when it is installed,
+  the cluster tests run too.
 
 ## Build and run
 
 ```bash
-cargo run                                   # debug build, BIND=0.0.0.0:8080
-cargo build --release                       # optimized build in target/release/ferrum
-RUST_LOG=debug UPSTREAM_URLS=http://127.0.0.1:11434 cargo run
+cargo run                                         # debug build on 0.0.0.0:8080
+ALLOW_ANONYMOUS=true RUST_LOG=debug cargo run      # local test without keys
+cargo build --release                             # optimized build in target/release/ferrum
 ```
 
-The release profile uses fat LTO, one codegen unit, `panic = "abort"` and symbol stripping. A release build takes a few minutes;
+The release profile uses fat LTO, one codegen unit, `panic = "abort"` and symbol stripping. It takes a few minutes;
 use debug builds while developing.
 
 ## Tests
 
 ```bash
-cargo test                                   # unit tests
-cargo build --release && ./scripts/smoke.sh  # end-to-end tests against the release binary
+cargo test                                        # unit tests
+cargo build --release && ./scripts/smoke.sh       # end-to-end tests against the release binary
 ```
 
-`scripts/smoke.sh` starts two fake backends (`scripts/fake_backend.py`, which streams three SSE tokens prefixed with its name),
-starts Ferrum on port 18080, and checks:
+`scripts/smoke.sh` runs Ferrum as a real process against two fake backends (`scripts/fake_backend.py`) and checks
+about 60 behaviours, grouped by area:
 
-* health, readiness, home page, dashboard, logo, security headers, `x-request-id`, `--healthcheck`;
-* `401` without a key and with a wrong key, `200` with a second key, protected `/metrics`;
-* round-robin: both backends serve requests;
-* streaming: tokens arrive more than 50 ms apart instead of in one block;
-* failover: after killing backend A, 6 requests in a row are all served by B, stats show a failover and A as down, `/metrics` agrees;
-* rate limiting: a burst of 60 requests produces `429`s.
+| Area | What is checked |
+|---|---|
+| Command line | `--version`, `hash-key`, `--check-config` (valid, all errors at once, duplicate keys), `--healthcheck` |
+| Basics | health, readiness, home page, dashboard, security headers, request ids |
+| Authentication | no key, wrong key, env key, `x-api-key`, hashed key from file, admin and user roles |
+| Proxy | round-robin across both backends, tokens arriving incrementally, request id forwarded to the backend |
+| Cache | miss then hit with identical body, isolation between keys, streams never cached |
+| Quotas and limits | per-key quota with `x-ratelimit-scope`, per-IP burst |
+| Live reload | key added without restart, key removed after `SIGHUP`, invalid file refused, backend list file edited |
+| CORS | allowed origin, unknown origin |
+| Metrics | histograms, per-backend and per-key series, cache and reload counters |
+| Failover | backend killed: all requests served by the other, then brought back by health checks without traffic |
+| Logs | JSON access log with key names, keys never logged |
+| Drain | `/readyz` 503 during the drain, traffic still served, process exits |
+| HTTPS | TLS, HTTP/2, proxy over HTTPS, `--healthcheck` over HTTPS |
+| Cluster (with Redis) | two instances sharing one limit, fail-open when Redis stops, Redis errors counted |
 
-Set `BIN=path/to/ferrum` to test another binary.
+Set `BIN=path/to/ferrum` to test another binary and `REQUIRE_REDIS=1` to fail when Redis is missing (CI does).
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every push to `main` and on pull requests:
+`.github/workflows/ci.yml` runs on pushes to `main`, on pull requests and every Monday:
 
 1. `cargo fmt --check`
 2. `cargo clippy --all-targets -- -D warnings`
 3. `cargo test`
-4. `cargo build --release --locked`
-5. `./scripts/smoke.sh`
+4. `cargo build --release --locked` and `./scripts/smoke.sh` with Redis
+5. `cargo deny check` (licences, advisories, duplicate and unknown sources) using `deny.toml`
+6. Lint of the deployment files: `helm lint`, `kubectl kustomize`, `promtool check rules`
+7. Docker image build
 
-`.github/workflows/pages.yml` publishes the documentation site when `site/`, `docs/` or the logos change.
+`.github/workflows/release.yml` runs when a `v*` tag is pushed: it builds static Linux binaries for x86_64 and aarch64,
+publishes them with `SHA256SUMS` on the GitHub release, and pushes a multi-arch image to GHCR with provenance and SBOM
+attestations. `.github/workflows/pages.yml` publishes the documentation site. Dependabot opens weekly updates for
+Cargo, GitHub Actions and Docker.
 
 ## Code tour
 
-All the server code is in `src/main.rs` (about 700 lines), in this order:
-
-| Section | What it contains |
-|---|---|
-| Shared state | `Backend` (URL + `down_until` atomic), `Metrics` (atomic counters), `AppState` (cloned into every handler) |
-| Configuration | `env_or`, `env_first`, `env_parse`, `split_list` |
-| `main` | CLI flags, config parsing, limiter purge task, router and middleware stack, graceful shutdown |
-| Middlewares | `track` (counters, `x-request-id`), `auth` + `key_ok`, `rate_limit` + `client_ip`, `security_headers` |
-| AI gateway | `proxy` (selection, failover, streaming), `ready` |
-| Observability | `stats` (JSON), `metrics` + `prom` (Prometheus text), `json_escape` |
-| Utilities | `healthcheck` (raw TCP probe), `shutdown_signal` |
-| Tests | unit tests for keys, client IP, escaping and list parsing |
+| File | Lines | What to read first |
+|---|---|---|
+| `src/main.rs` | ~520 | `main` (command line), `serve` (start-up order), `spawn_reloader` and `reload`, `shutdown` |
+| `src/config.rs` | ~470 | `Config::from_lookup`: every variable, its default and its validation. Tests use a fake lookup instead of the real environment |
+| `src/app.rs` | ~860 | `router` (middleware order), `track` (request id, access log), `authenticate`, `auth_api`, `stats`, `prometheus` |
+| `src/proxy.rs` | ~240 | `proxy` (cache, failover loop) and `Tracked` (stream wrapper doing the accounting on drop) |
+| `src/backends.rs` | ~250 | `Pool::order` (balancing), `mark_down` / `mark_up`, `spawn_health_checks`, `Pool::reload` |
+| `src/keys.rs` | ~330 | `parse_file`, `KeyStore::verify` (constant time), `Registry` (stats kept across reloads) |
+| `src/limits.rs` | ~180 | `Limits::check_ip` and `check_key`: local buckets or Redis, fail-open or fail-closed |
+| `src/cache.rs` | ~130 | `Cache::key` (scope, method, path, body hash), expiry and eviction |
+| `src/metrics.rs` | ~220 | `Histogram` (lock-free buckets) and the Prometheus text helpers |
 
 Other folders:
 
 | Path | Purpose |
 |---|---|
-| `assets/` | Dashboard HTML/JS and logos, embedded with `include_str!` |
+| `assets/` | Dashboard HTML and JS, logos, embedded in the binary with `include_str!` |
 | `public/` | Default home page served from `PUBLIC_DIR` |
-| `scripts/` | End-to-end test and fake backend |
-| `deploy/` | systemd unit and Caddyfile |
-| `docs/` | This documentation (also rendered on the website) |
-| `site/` | The documentation website: plain HTML/CSS/JS, no build step |
+| `scripts/` | End-to-end tests and fake backend |
+| `deploy/` | systemd unit, Caddyfile, Kubernetes manifests, Helm chart, Prometheus alerts |
+| `docs/` | This documentation, also rendered on the website |
+| `site/` | The documentation website: plain HTML, CSS and JS, no build step |
 
 ### Design rules
 
-* **Hot path without locks**: counters and backend state are atomics with `Relaxed` ordering.
+* **No locks on the hot path.** Counters, histograms and backend state are atomics; lists that can be reloaded live
+  behind `arc-swap`.
 * **No `unsafe`.**
-* **Few dependencies**: metrics and JSON are formatted by hand. A new crate needs a good reason.
-* **Every new setting** goes in `docs/CONFIGURATION.md`, `.env.example` and the configuration generator in `site/app.js`.
+* **Few dependencies.** Metrics and JSON are formatted by hand. A new crate needs a good reason.
+* **Validate everything, then swap.** Configuration and reloaded files are checked completely before they replace the
+  current version, and errors are collected rather than reported one at a time.
+* **Never log a secret.** Use key names.
+* **Every new setting** goes in `src/config.rs`, `docs/CONFIGURATION.md`, `.env.example`, the configuration generator
+  in `site/app.js`, and if relevant the Helm chart.
+* **Every new behaviour** gets a unit test, and an end-to-end check in `scripts/smoke.sh` when it involves the network.
 
 ## Working on the documentation site
 
 ```bash
+mkdir -p site/docs && cp docs/*.md CHANGELOG.md CONTRIBUTING.md site/docs/
 python3 -m http.server -d site 8000     # open http://localhost:8000
 ```
 
-The docs viewer (`site/docs.html`) loads Markdown from `site/docs/`. That folder is filled by the Pages workflow
-from `docs/` at deploy time, so to preview it locally run:
-
-```bash
-mkdir -p site/docs && cp docs/*.md site/docs/
-```
-
-`site/docs/` is git-ignored.
+`site/docs/` is filled by the Pages workflow at deploy time and is git-ignored.
 
 ## Releasing
 
-1. Update `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows.
+1. Update `version` in `Cargo.toml` and in `deploy/helm/ferrum/Chart.yaml`, run `cargo build` so `Cargo.lock` follows.
 2. Move the `Unreleased` entries in `CHANGELOG.md` under the new version with today's date.
-3. Commit as `chore(release): X.Y.Z`, tag `vX.Y.Z`, push the tag.
-4. Create the GitHub release from the changelog entry.
+3. Commit as `chore(release): X.Y.Z`, tag `vX.Y.Z`, push the tag. The release workflow does the rest.
+4. Edit the GitHub release notes from the changelog entry.
 
 ## Commit messages
 
-[Conventional Commits](https://www.conventionalcommits.org/): `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`,
-with an optional scope such as `gateway`, `auth`, `metrics`, `site`.
+[Conventional Commits](https://www.conventionalcommits.org/): `feat`, `fix`, `docs`, `refactor`, `perf`, `test`,
+`build`, `ci`, `chore`, with an optional scope such as `gateway`, `auth`, `metrics`, `deploy`, `site`.

@@ -1,19 +1,46 @@
 # Deployment
 
-## 1. Docker
+Ferrum ships as one binary or one container image. Pick the setup that matches your infrastructure; every file
+mentioned here is in the [`deploy`](../deploy) folder and was checked with its own tool (`kubectl kustomize`,
+`helm lint`, `promtool`, `caddy validate`, `systemd-analyze`).
+
+Before any deployment, validate the configuration:
 
 ```bash
-docker build -t ferrum .
+ferrum --check-config
+```
+
+## Release binaries
+
+Each [release](https://github.com/ghostland-dev/ferrum/releases) has Linux binaries for x86_64 and aarch64, statically
+linked with musl so they run on any distribution, plus a `SHA256SUMS` file.
+
+```bash
+curl -LO https://github.com/ghostland-dev/ferrum/releases/download/v0.3.0/ferrum-0.3.0-x86_64-linux.tar.gz
+curl -LO https://github.com/ghostland-dev/ferrum/releases/download/v0.3.0/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+tar xzf ferrum-0.3.0-x86_64-linux.tar.gz
+./ferrum --version
+```
+
+## Docker
+
+```bash
 docker run -d --name ferrum -p 8080:8080 \
   -e API_KEYS=$(openssl rand -hex 32) \
   -e UPSTREAM_URLS=http://host.docker.internal:11434 \
-  -v $PWD/public:/public:ro ferrum
+  --add-host host.docker.internal:host-gateway \
+  --read-only --cap-drop ALL \
+  ghcr.io/ghostland-dev/ferrum:0.3.0
 ```
 
-The final image is `distroless` (no shell), runs as non-root and ships a `HEALTHCHECK` based on
-`ferrum --healthcheck`.
+The image is built on distroless (no shell, no package manager), runs as a non-root user, logs in JSON and has a
+`HEALTHCHECK` based on `ferrum --healthcheck`. It is published for `linux/amd64` and `linux/arm64`. To serve your own
+site, mount it on `/public`.
 
-## 2. Docker Compose (Ferrum + Ollama)
+To build it yourself: `docker build -t ferrum .`
+
+## Docker Compose
 
 ```bash
 export API_KEYS=$(openssl rand -hex 32)
@@ -21,28 +48,78 @@ docker compose up -d --build
 docker compose exec ollama ollama pull llama3
 ```
 
-Only Ferrum publishes a port; Ollama stays on the internal network.
-For an NVIDIA GPU, add a device reservation to `ollama` (see the Docker Compose "gpus" documentation).
+Only Ferrum publishes a port; Ollama is reachable only through it. Start with `--profile cluster` to add Redis, then
+set `REDIS_URL=redis://redis:6379` and scale with `docker compose up -d --scale ferrum=3` behind your load balancer.
+For an NVIDIA GPU, add a device reservation to the `ollama` service.
 
-## 3. systemd (bare binary)
+## systemd
 
 ```bash
-sudo install -m 755 target/release/ferrum /usr/local/bin/ferrum
+sudo install -m 755 ferrum /usr/local/bin/ferrum
 sudo useradd --system --no-create-home ferrum
 sudo mkdir -p /var/www/ferrum /etc/ferrum
 sudo cp deploy/ferrum.service /etc/systemd/system/
-sudo cp .env.example /etc/ferrum/ferrum.env   # then edit the values
+sudo cp .env.example /etc/ferrum/ferrum.env     # then edit it
+sudo chmod 640 /etc/ferrum/ferrum.env && sudo chgrp ferrum /etc/ferrum/ferrum.env
 sudo systemctl enable --now ferrum
 ```
 
-The unit applies systemd hardening (`NoNewPrivileges`, `ProtectSystem=strict`, and so on).
+The unit validates the configuration before starting (`ExecStartPre=ferrum --check-config`), applies systemd's
+sandboxing options, and maps `systemctl reload ferrum` to `SIGHUP`, which reloads the keys, the backend list and the
+certificate without dropping connections.
 
-## 4. TLS with Caddy (recommended)
+## Kubernetes
 
-See `deploy/Caddyfile`: automatic HTTPS (Let's Encrypt) and `flush_interval -1` so streaming is not buffered.
-With this setup, run Ferrum with `BIND=127.0.0.1:8080` and `TRUST_PROXY=true`.
+Plain manifests with kustomize:
 
-### nginx
+```bash
+# 1. Your backends
+$EDITOR deploy/kubernetes/backends.txt
+# 2. Your keys (see deploy/kubernetes/secret.example.yaml)
+kubectl create secret generic ferrum-keys \
+  --from-file=keys=./keys \
+  --from-literal=admin-keys="$(openssl rand -hex 32)" \
+  --from-literal=redis-url="redis://:password@redis:6379"
+# 3. Deploy
+kubectl apply -k deploy/kubernetes
+```
+
+This creates a Deployment with 3 replicas spread across nodes, a Service, a PodDisruptionBudget (at least 2 pods
+available) and a HorizontalPodAutoscaler (3 to 12 pods on CPU). Pods run read-only, non-root, with every capability
+dropped and the default seccomp profile. The keys file and the backend list are mounted from the Secret and the
+ConfigMap, so `kubectl apply` of a new list reaches running pods without a restart.
+
+Or with Helm:
+
+```bash
+helm install ferrum deploy/helm/ferrum \
+  --set keys.existingSecret=ferrum-keys \
+  --set backends='{http://vllm-0:8000,http://vllm-1:8000}' \
+  --set autoscaling.enabled=true
+```
+
+See [`values.yaml`](../deploy/helm/ferrum/values.yaml) for every option, including the Prometheus Operator
+`ServiceMonitor`. For behaviour across replicas (shared limits, rolling updates, readiness), read
+[Clustering](CLUSTERING.md).
+
+## HTTPS
+
+### Directly in Ferrum
+
+```bash
+TLS_CERT_FILE=/etc/ferrum/fullchain.pem TLS_KEY_FILE=/etc/ferrum/privkey.pem BIND=0.0.0.0:443 ferrum
+```
+
+HTTP/2 is negotiated automatically. When certbot or cert-manager renews the files, Ferrum loads the new certificate
+within `RELOAD_INTERVAL_SECS`, without dropping connections. To bind port 443 as a non-root user, uncomment
+`AmbientCapabilities=CAP_NET_BIND_SERVICE` in the systemd unit.
+
+### Behind Caddy
+
+[`deploy/Caddyfile`](../deploy/Caddyfile) gets certificates from Let's Encrypt automatically and disables buffering
+so tokens stream through. Run Ferrum with `BIND=127.0.0.1:8080 TRUST_PROXY=true`.
+
+### Behind nginx
 
 ```nginx
 location / {
@@ -51,43 +128,28 @@ location / {
     proxy_buffering off;          # required for token streaming
     proxy_read_timeout 300s;
     proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Request-Id $request_id;
 }
 ```
 
-## 5. Kubernetes (excerpt)
+### Behind a cloud load balancer
 
-```yaml
-containers:
-  - name: ferrum
-    image: registry.example.com/ferrum:0.2.0
-    env:
-      - { name: UPSTREAM_URLS, value: "http://vllm:8000" }
-      - { name: TRUST_PROXY,   value: "true" }
-      - name: API_KEYS
-        valueFrom: { secretKeyRef: { name: ferrum, key: api-keys } }
-    ports: [{ containerPort: 8080 }]
-    livenessProbe:  { httpGet: { path: /healthz, port: 8080 } }
-    readinessProbe: { httpGet: { path: /readyz,  port: 8080 } }
-    securityContext: { readOnlyRootFilesystem: true, runAsNonRoot: true, allowPrivilegeEscalation: false }
-```
+Set `TRUST_PROXY=true` and make sure the instances are reachable only from the load balancer (security group or
+network policy). Configure the health check on `/readyz` and raise the idle timeout above your longest generation
+(AWS ALB defaults to 60 seconds, which can cut long streams).
 
-## 6. Monitoring
+## Monitoring
 
-Prometheus:
+Scrape `/metrics` with an admin key and load the alert rules from
+[`deploy/prometheus/alerts.yml`](../deploy/prometheus/alerts.yml). Details in [Observability](OBSERVABILITY.md).
 
-```yaml
-scrape_configs:
-  - job_name: ferrum
-    metrics_path: /metrics
-    authorization: { type: Bearer, credentials: "<one of your API_KEYS>" }
-    static_configs: [{ targets: ["ferrum:8080"] }]
-```
+## System tuning
 
-Useful alerts: `ferrum_backend_up == 0`, `rate(ferrum_failovers_total[5m]) > 0`,
-an unusually high `rate(ferrum_unauthorized_total[5m])`.
-
-## 7. System tuning
-
-* Open files: `LimitNOFILE=65536` (already in the systemd unit) or `ulimit -n 65536`.
+* Open files: `LimitNOFILE=65536` is set in the systemd unit; raise it for many thousands of concurrent streams.
 * Build for your CPU: `RUSTFLAGS="-C target-cpu=native" cargo build --release`.
-* Static musl binary: `rustup target add x86_64-unknown-linux-musl && cargo build --release --target x86_64-unknown-linux-musl`.
+* Keep `MAX_CONCURRENCY` in line with what your backends can actually queue.
+
+## Upgrading
+
+Read the [changelog](../CHANGELOG.md) before upgrading: breaking changes are listed under each version. With 2 or more
+replicas and the drain settings above, a rolling update drops no request.
