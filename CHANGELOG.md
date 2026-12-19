@@ -5,6 +5,46 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-19
+
+The four features announced on the project status board: routing by model name, token usage per key, OpenTelemetry
+traces and automatic certificates. No breaking change: every new feature is off until you configure it.
+
+### Added
+
+- **Routing by model name.** `MODEL_ROUTES` or `MODEL_ROUTES_FILE` (reloaded live) send requests to different backend
+  pools depending on the `model` field of the JSON body. Exact names and prefixes ending with `*`; exact match first,
+  then the longest prefix, then `UPSTREAM_URLS`. Each route has its own balancing and failover; a backend listed in
+  several routes shares its health and counters. `MODEL_ROUTES_STRICT=true` answers unknown models with an
+  OpenAI-style `404 model_not_found`.
+- **Token usage per key.** Prompt and completion tokens are read from the end of successful backend responses
+  (OpenAI `usage`, Ollama `prompt_eval_count` / `eval_count`, `input_tokens` / `output_tokens`), streamed or not, and
+  counted per key, backend and route. New metrics `ferrum_{key,backend,route}_{prompt,completion}_tokens_total` and
+  `ferrum_route_requests_total`; token fields and a `routes` list in `/_ferrum/stats`; tokens and routes on the
+  dashboard.
+- **OpenTelemetry traces.** With `OTEL_EXPORTER_OTLP_ENDPOINT`, a server span per request and a client span per backend
+  attempt are exported over OTLP/HTTP, and the W3C `traceparent` header is sent to backends so their spans join the
+  trace. Incoming trace context is followed only with `TRUST_PROXY=true`. Sampling with `OTEL_TRACES_SAMPLER_ARG`,
+  `OTEL_SERVICE_NAME`, `OTEL_SDK_DISABLED` and the standard `OTEL_EXPORTER_OTLP_*` variables.
+- **Automatic certificates.** `ACME_DOMAINS` gets certificates from Let's Encrypt or any ACME server through the
+  TLS-ALPN-01 challenge on the HTTPS port, keeps them in `ACME_CACHE_DIR` and renews them in the background.
+  `ACME_CONTACT`, `ACME_DIRECTORY` (`letsencrypt`, `letsencrypt-staging` or a URL) and `ACME_CA_FILE` for private
+  ACME servers. `--healthcheck` works in this mode.
+- Access log fields `model` and `trace_id`.
+- `--check-config` shows model routes, certificates and tracing, and warns when `ACME_DOMAINS` is used on a port
+  other than 443 or without a contact.
+- Helm: `modelRoutes` value, rendered into a live-reloaded file. systemd unit: commented `StateDirectory` for the ACME
+  cache.
+- `scripts/acme-test.sh` tests automatic certificates against Pebble; it runs in CI. The end-to-end suite gains checks
+  for model routes, token usage and trace export, with a fake OTLP collector.
+
+### Changed
+
+- HTTPS backends are verified against the system's trust store instead of a certificate list compiled into the
+  binary (reqwest 0.13 with rustls-platform-verifier). A private CA installed on the host is now trusted. The
+  container images already include the CA bundle; a custom image needs `/etc/ssl/certs` too.
+- The `backend … unreachable` log line was documented as `warn`; it is `error`, and the documentation now says so.
+
 ## [0.3.0] - 2026-12-19
 
 This release makes Ferrum ready to run as a cluster in production. Read **Breaking changes** before upgrading.
@@ -79,7 +119,8 @@ This release makes Ferrum ready to run as a cluster in production. Read **Breaki
 - Static file server with SPA fallback and compression.
 - Streaming AI reverse proxy, Bearer authentication, per-IP rate limiting, security headers.
 
-[Unreleased]: https://github.com/ghostland-dev/ferrum/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/ghostland-dev/ferrum/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/ghostland-dev/ferrum/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ghostland-dev/ferrum/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ghostland-dev/ferrum/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ghostland-dev/ferrum/releases/tag/v0.1.0

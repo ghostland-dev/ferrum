@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| 0.3.x | ✅ |
+| 0.4.x | ✅ |
+| 0.3.x | Security fixes until 2027-03-31 |
 | < 0.3 | ❌ |
 
 ## Reporting a vulnerability

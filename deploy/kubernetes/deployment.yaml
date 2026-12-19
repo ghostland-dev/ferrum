@@ -27,7 +27,7 @@ spec:
             matchLabels: { app.kubernetes.io/name: ferrum }
       containers:
         - name: ferrum
-          image: ghcr.io/ghostland-dev/ferrum:0.3.0
+          image: ghcr.io/ghostland-dev/ferrum:0.4.0
           ports: [{ name: http, containerPort: 8080 }]
           env:
             - { name: UPSTREAM_URLS_FILE, value: /etc/ferrum/backends/backends.txt }
