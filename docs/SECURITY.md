@@ -22,7 +22,8 @@ A fresh Ferrum with no configuration is closed:
 | Unauthorized use of the models | API keys required. Keys are held as SHA-256 digests and compared in constant time with every stored digest, so timing reveals nothing. |
 | Stolen keys file or config | The keys file accepts `sha256:` digests, so it can hold no secret at all. `ferrum hash-key` reads from standard input, keeping keys out of shell history. |
 | Monitoring credential reused for the API | `ADMIN_KEYS` are separate: admin keys can read metrics but get `403` on `/v1/*`, user keys get `403` on metrics. |
-| One client starving the others | Per-key quotas (`rpm`), per-IP rate limit, shared across the cluster with Redis. |
+| One client starving the others | Per-key quotas (`rpm`), per-IP rate limit and per-key token budgets (`tokens=`), shared across the cluster with Redis. |
+| Runaway cost from one key | Token budgets refuse a key with `429` once it has used N tokens in an hour, day, week or month. The request that crosses the budget still completes, so set budgets with some margin. |
 | Application-level DoS | Concurrency cap with immediate `503`, body size limit, timeouts on headers and on silent backends, unauthenticated requests rejected before rate limiting so they can't consume real users' quotas. |
 | Client credentials leaking to backends | Header allow-list: the client's `Authorization`, `x-api-key` and cookies are never forwarded. A separate `UPSTREAM_API_KEY` can be sent instead. |
 | Response cache leaking data between tenants | Cache entries are scoped per key name; only `200` non-streamed answers are stored; off by default. |
@@ -30,7 +31,9 @@ A fresh Ferrum with no configuration is closed:
 | Log injection or secret leakage in logs | Keys never appear in logs or metrics, only key names. Incoming request ids are validated (charset and length) before being reused. |
 | Secrets or prompts leaking into traces | Spans hold the method, path, status, key name, model name, backend address and token counts. Never the key, headers, prompt or answer. Tracing is off unless you set an endpoint. |
 | Forged trace context | An incoming `traceparent` is ignored unless `TRUST_PROXY=true`, so outside clients can't attach requests to your traces or force sampling. |
-| Certificate private keys on disk | With `ACME_DOMAINS`, the ACME account key and certificate keys are written to `ACME_CACHE_DIR`. Give that folder to the Ferrum user only (`chmod 700`), and back it up like any private key. |
+| Certificate private keys on disk | With `ACME_DOMAINS`, the ACME account key and certificate keys are written to `ACME_CACHE_DIR` (DNS-01 files are created with mode `600`). Give that folder to the Ferrum user only (`chmod 700`), and back it up like any private key. |
+| Certificate private keys in Redis | With `ACME_STORE=redis`, the certificate key and ACME account key are stored in Redis **unencrypted**. Anyone who can read that Redis can impersonate your domains. Use a Redis reachable only by Ferrum, with a password or ACL and TLS (`rediss://`), and keep it out of shared caches. |
+| DNS API token | The Cloudflare token can change DNS records. Scope it to Zone:Read and DNS:Edit on the zones Ferrum needs, and keep it in a secret. A hook (`ACME_DNS_HOOK`) is run without a shell, with the record name and value as arguments. |
 | XSS, clickjacking, MIME sniffing | Strict CSP (scripts from `'self'` only), `X-Frame-Options: DENY`, `nosniff`. The dashboard builds its DOM with `textContent` only. |
 | Bad configuration pushed live | Every reload is fully validated; an invalid file is refused and the previous version stays active. `--check-config` lets CI catch errors before deployment. |
 | Memory corruption | Ferrum's own code contains no `unsafe` block. |
@@ -41,23 +44,26 @@ A fresh Ferrum with no configuration is closed:
 
 Be clear about these before relying on Ferrum alone:
 
-* **No automatic certificates in a cluster.** `ACME_DOMAINS` works for one instance with port 443 reachable. For
-  several instances or wildcard names, use cert-manager, certbot with a DNS challenge, or your load balancer.
+* **DNS-01 supports Cloudflare and hooks only.** Other DNS providers need a small script (`ACME_DNS_HOOK`) that calls
+  their API or a tool such as `nsupdate`.
 * **No user accounts, OAuth or JWT.** Authentication is by API key. For per-user identity, put your own service or an
   identity-aware proxy in front and give each service its own key.
 * **No inspection of prompts or answers.** There is no content filtering, PII redaction or prompt-injection detection.
 * **No WAF.** Use your cloud provider's or a dedicated one if you need request filtering.
 * **No encryption at rest.** Ferrum stores nothing on disk, except the ACME cache when automatic certificates are on.
+  Certificates kept in Redis are not encrypted either.
+* **Token budgets are not exact.** Usage is known only when a response ends, so concurrent requests and the request
+  that crosses the limit can go over it. They protect against runaway use, not as exact billing.
 * **Rate limit windows are approximate.** Redis windows are fixed, so a client can briefly reach up to twice the limit
   across a window boundary.
-* **No independent security audit** has been done yet. The code is small (about 4,500 lines of Rust, tests included) and open to review.
+* **No independent security audit** has been done yet. The code is small (about 6,400 lines of Rust, tests included) and open to review.
 
 ## Production checklist
 
 - [ ] Keys generated with `openssl rand -hex 32`, stored as `sha256:` digests in `API_KEYS_FILE`, mounted from a secret
 - [ ] One key per client or service, so you can revoke and monitor them separately
 - [ ] `ADMIN_KEYS` set and used only by Prometheus and operators
-- [ ] HTTPS on, with `TLS_CERT_FILE` / `TLS_KEY_FILE`, `ACME_DOMAINS` (single instance) or a proxy in front
+- [ ] HTTPS on, with `TLS_CERT_FILE` / `TLS_KEY_FILE`, `ACME_DOMAINS` or a proxy in front
 - [ ] `TRUST_PROXY=true` **only** if Ferrum is reachable solely through that proxy
 - [ ] Backends on a private network, never reachable without going through Ferrum
 - [ ] `KEY_RATE_LIMIT_RPM`, `RATE_LIMIT_RPS`, `MAX_BODY_BYTES`, `MAX_CONCURRENCY` sized for your traffic
@@ -87,5 +93,5 @@ provenance attestations and an SBOM:
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify oci://ghcr.io/ghostland-dev/ferrum:0.4.0 --owner ghostland-dev
+gh attestation verify oci://ghcr.io/ghostland-dev/ferrum:0.5.0 --owner ghostland-dev
 ```

@@ -50,13 +50,15 @@ LM Studio, SGLang and others.
 2. **Timeout**: `REQUEST_TIMEOUT_SECS` (300 s) until the backend's response headers.
 3. **Authentication** (above).
 4. **Per-key quota**, if the key has one: `429` with `Retry-After: 60` and `x-ratelimit-scope: key`.
-5. **Per-IP rate limit**: `429` with `Retry-After: 1` and `x-ratelimit-scope: ip`.
-6. **Body** read into memory, up to `MAX_BODY_BYTES`, so it can be replayed on failover.
-7. **Model route** chosen from the `model` field of a JSON `POST` body when [model routes](CONFIGURATION.md#routing-by-model-name)
+5. **Token budget**, if the key has one and has used it up in the current window: `429` with `Retry-After` set to the
+   seconds left in the window and `x-ratelimit-scope: tokens`.
+6. **Per-IP rate limit**: `429` with `Retry-After: 1` and `x-ratelimit-scope: ip`.
+7. **Body** read into memory, up to `MAX_BODY_BYTES`, so it can be replayed on failover.
+8. **Model route** chosen from the `model` field of a JSON `POST` body when [model routes](CONFIGURATION.md#routing-by-model-name)
    are set. In strict mode, an unknown model gets `404` here.
-8. **Cache** lookup when `CACHE_TTL_SECS` is set.
-9. **Backend selection and failover** inside the route (see [Architecture](ARCHITECTURE.md#life-of-an-ai-request)).
-10. **Streaming** of the response, and token counting at its end.
+9. **Cache** lookup when `CACHE_TTL_SECS` is set.
+10. **Backend selection and failover** inside the route (see [Architecture](ARCHITECTURE.md#life-of-an-ai-request)).
+11. **Streaming** of the response, and token counting at its end.
 
 ### What is forwarded
 
@@ -67,6 +69,15 @@ LM Studio, SGLang and others.
 
 Ferrum adds `x-accel-buffering: no` so nginx and similar proxies don't buffer the response, and
 `x-ferrum-cache: hit` or `miss` when the cache is on. `GET` and `HEAD` requests are sent without a body.
+
+For a key with a token budget, every answer also carries the OpenAI-style headers below. They describe the budget
+before this request; its own tokens are counted when its response ends.
+
+| Header | Example | Meaning |
+|---|---|---|
+| `x-ratelimit-limit-tokens` | `2000000` | tokens allowed per window |
+| `x-ratelimit-remaining-tokens` | `1250000` | tokens left in the current window |
+| `x-ratelimit-reset-tokens` | `86399s` | seconds until the window ends (UTC hour, day, Monday-based week or calendar month) |
 
 ### Status codes
 
@@ -79,6 +90,7 @@ Ferrum adds `x-accel-buffering: no` so nginx and similar proxies don't buffer th
 | `408` | no response headers within `REQUEST_TIMEOUT_SECS` | empty |
 | `413` | body larger than `MAX_BODY_BYTES` | `payload too large` or `length limit exceeded` |
 | `429` | per-key quota or per-IP limit (see `x-ratelimit-scope`) | `rate limited…` |
+| `429` | token budget of the key used up (`x-ratelimit-scope: tokens`) | OpenAI-style JSON error, code `token_budget_exceeded` |
 | `502` | no backend could be reached | `upstream unavailable` |
 | `502`, `503`, `504` | returned by the **last** backend tried | backend body |
 | `503` | `MAX_CONCURRENCY` reached, or Redis down with `REDIS_FAIL_OPEN=false` | empty or `rate limiter unavailable` |
@@ -93,6 +105,15 @@ never compressed and never cached, so each token is flushed immediately. Failove
 starts. If a backend dies in the middle of a stream, the client's connection ends and the request is not replayed,
 because the client already received part of the answer. Ferrum never cuts a stream on its own; only
 `UPSTREAM_READ_TIMEOUT_SECS` of silence from the backend ends it.
+
+### Token budget used up
+
+```json
+{"error":{"message":"token budget of this API key used up: 2000417 tokens used, 2000000 allowed per month","type":"tokens","code":"token_budget_exceeded"}}
+```
+
+OpenAI SDKs treat it like their own token limit and retry after `Retry-After`, which can be long; set a retry limit in
+your client if waiting until the next window is not wanted.
 
 ### Unknown model in strict mode
 
@@ -138,7 +159,7 @@ The same data as JSON, sent with `Cache-Control: no-store`:
 
 ```json
 {
-  "version": "0.4.0",
+  "version": "0.5.0",
   "instance": "a1b2c3",
   "uptime_secs": 3600,
   "draining": false,
@@ -167,7 +188,7 @@ The same data as JSON, sent with `Cache-Control: no-store`:
       "backends": ["http://gpu1:8000", "http://gpu2:8000"] }
   ],
   "keys": [
-    { "name": "alice", "requests": 300, "rate_limited": 2, "prompt_tokens": 61200, "completion_tokens": 17400 }
+    { "name": "alice", "requests": 300, "rate_limited": 2, "budget_exceeded": 0, "prompt_tokens": 61200, "completion_tokens": 17400 }
   ]
 }
 ```
@@ -176,6 +197,27 @@ The same data as JSON, sent with `Cache-Control: no-store`:
 They are `null` before the first request. `routes` always contains `default` (the `UPSTREAM_URLS` pool) first, then one
 entry per model route. Token counts are those reported by the backends (see
 [Token usage](OBSERVABILITY.md#token-usage)); the top-level totals are the sum over routes.
+
+## `/_ferrum/usage`
+
+Token usage per user key, for billing and budgets. Admin keys only, sent with `Cache-Control: no-store`. With
+`REDIS_URL`, the numbers are the totals of the whole cluster since the counters were created in Redis (`"scope": "cluster"`);
+otherwise they are those of this instance since it started (`"scope": "instance"`). If Redis can't be reached, the
+local numbers are returned with `"scope": "instance"`.
+
+```json
+{
+  "scope": "cluster",
+  "keys": [
+    { "name": "alice", "prompt_tokens": 1712004, "completion_tokens": 288413,
+      "budget": { "tokens": 2000000, "period": "month", "used": 2000417, "remaining": 0, "resets_at": 1798761600 } },
+    { "name": "ci-pipeline", "prompt_tokens": 51200, "completion_tokens": 9100, "budget": null }
+  ]
+}
+```
+
+`used` counts the current window only; `resets_at` is a Unix time in seconds. `prompt_tokens` and `completion_tokens`
+never reset. In Redis they live in `{REDIS_PREFIX}usage:{name}`; delete that key to start over.
 
 ## `/_ferrum`
 

@@ -36,9 +36,11 @@ They are counted separately in `ferrum_unauthorized_total`.
 | `src/proxy.rs` | `/v1/*`: model route choice, cache lookup, backend selection, failover, streaming with per-backend tracking, upstream spans |
 | `src/backends.rs` | Backend pool and model routes, round-robin and least-connections, passive pausing, active health checks, live reload |
 | `src/usage.rs` | Reads token usage from the end of backend responses (OpenAI, Ollama and Anthropic formats) |
-| `src/telemetry.rs` | Log output, OpenTelemetry tracer, W3C trace context in and out |
+| `src/telemetry.rs` | Log output, OpenTelemetry tracer and meter (OTLP over HTTP or gRPC), W3C trace context in and out |
+| `src/budget.rs` | Token budget parsing and UTC windows (hour, day, week, calendar month) |
+| `src/certs.rs` | DNS-01 certificates: ordering, TXT records through Cloudflare or a hook, storage in a folder or Redis with a lock, renewal |
 | `src/keys.rs` | Key parsing, hashing, constant-time verification, roles, per-key quotas, counters kept across reloads |
-| `src/limits.rs` | Per-IP and per-key limits, local token buckets or shared Redis windows, fail-open or fail-closed |
+| `src/limits.rs` | Per-IP and per-key limits, token budgets and usage totals, local or shared through Redis, fail-open or fail-closed |
 | `src/cache.rs` | Optional response cache, scoped per key, with expiry and eviction |
 | `src/metrics.rs` | Lock-free counters and histograms, Prometheus and JSON formatting |
 
@@ -47,8 +49,8 @@ They are counted separately in `ferrum_unauthorized_total`.
 1. **Request id**: taken from `x-request-id` if `TRUST_PROXY=true` and valid, otherwise generated with a per-instance prefix.
 2. **Authentication**: the key from `Authorization: Bearer` or `x-api-key` is hashed with SHA-256 and compared in constant time
    with every stored digest. The role must be `user`.
-3. **Per-key quota** (if the key has `rpm`), then **per-IP rate limit**. Local token buckets, or one atomic Redis `INCR` each
-   when `REDIS_URL` is set.
+3. **Per-key quota** (if the key has `rpm`), then **token budget** (if the key has one), then **per-IP rate limit**.
+   Local counters, or one Redis round trip each when `REDIS_URL` is set.
 4. **Body** read into memory (up to `MAX_BODY_BYTES`), which makes the request replayable.
 5. **Model route**: when routes are configured, the top-level `model` field of a JSON body picks the backend pool: exact
    name, then longest prefix, then the default pool. In strict mode an unknown model is answered `404`.
@@ -62,8 +64,8 @@ They are counted separately in `ferrum_unauthorized_total`.
 10. **Streaming**: as soon as headers arrive, the body is relayed chunk by chunk with `x-accel-buffering: no`. A wrapper around the
    stream keeps `ferrum_active_streams` and the backend's active count accurate until the last byte or the client's disconnect,
    records the full response time, and fills the cache when the answer is cacheable. It also keeps the last 16 KiB of a
-   successful response; when the stream ends, the token usage found there is added to the key, backend and route, and to
-   the upstream span, which closes at that moment.
+   successful response; when the stream ends, the token usage found there is added to the key, backend and route, to
+   the key's budget window (and to Redis in the background), and to the upstream span, which closes at that moment.
 
 ## Backend health
 
@@ -113,4 +115,5 @@ they are missing or close to expiry, stored in `ACME_CACHE_DIR`, and swapped in 
 * `/v1/*` request bodies are held in memory, so very large uploads are not a good fit.
 * Ferrum forwards requests as they are; it doesn't translate between provider APIs.
 * Token counts come from the backends. Ferrum doesn't tokenize, so a backend that doesn't report usage isn't counted.
-* Automatic certificates use the TLS-ALPN-01 challenge only: port 443 must reach Ferrum, and wildcards aren't possible.
+* Token budgets are checked before a request and charged after it, so they can be exceeded by the requests in flight.
+* DNS-01 talks to Cloudflare directly; other DNS providers go through a hook program.

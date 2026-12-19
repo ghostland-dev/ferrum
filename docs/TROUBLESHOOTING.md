@@ -57,6 +57,9 @@ Check the `x-ratelimit-scope` header:
 
 * `key`: the key's quota (`rpm` in the keys file, or `KEY_RATE_LIMIT_RPM`) is used up for this minute.
 * `ip`: the client IP sent more than `RATE_LIMIT_RPS` requests in a second.
+* `tokens`: the key's token budget (`tokens=` in the keys file, or `KEY_TOKEN_BUDGET`) is used up until the end of the
+  window; `Retry-After` gives the seconds left. `GET /_ferrum/usage` with an admin key shows each key's use. To give a key
+  more, raise its budget in the keys file (applied on reload); usage already counted stays.
 
 Behind a proxy without `TRUST_PROXY=true`, every request seems to come from the proxy and all clients share one IP
 limit. Set `TRUST_PROXY=true` **only** if Ferrum can be reached solely through that proxy.
@@ -117,8 +120,11 @@ turn strict mode off so unknown models go to `UPSTREAM_URLS`.
 ## No traces in my tracing backend
 
 * Check that `ferrum --check-config` shows `tracing … OpenTelemetry to …`.
-* The endpoint is the OTLP **HTTP** port (4318), not gRPC (4317). With `OTEL_EXPORTER_OTLP_ENDPOINT`, Ferrum adds
-  `/v1/traces`; with `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, give the full URL.
+* The port must match the protocol: 4318 for the default `http/protobuf`, 4317 with `OTEL_EXPORTER_OTLP_PROTOCOL=grpc`.
+  Over HTTP, `OTEL_EXPORTER_OTLP_ENDPOINT` gets `/v1/traces` added; with `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, give
+  the full URL. Over gRPC, give the base URL only.
+* No metrics? They are off unless `OTEL_METRICS_EXPORTER=otlp`, and sent every 60 s by default
+  (`OTEL_METRIC_EXPORT_INTERVAL`).
 * Spans are sent in batches every 5 seconds by default; wait a moment.
 * `OTEL_TRACES_SAMPLER_ARG=0` keeps no new trace.
 * Export failures are logged as `OTLP export exhausted retries` (target `opentelemetry-otlp`) and
@@ -133,6 +139,16 @@ turn strict mode off so unknown models go to `UPSTREAM_URLS`.
   wasn't persistent. Make it a volume, test with `ACME_DIRECTORY=letsencrypt-staging`, and wait for the limit to reset.
 * Until the first certificate arrives, HTTPS connections fail with a handshake error. This is expected for a few
   seconds after the first start.
+* With DNS-01:
+  * `Cloudflare API: ... Invalid access token` or `no zone found`: the token lacks Zone:Read or DNS:Edit on that zone.
+  * `ACME_DNS_HOOK ... failed`: the hook exited with an error; its standard error is in the message. Run it by hand
+    with `set _acme-challenge.example.com test`.
+  * `the ACME server did not validate the TXT records`: the record was not visible yet. Raise `ACME_DNS_WAIT_SECS`, and
+    check with `dig TXT _acme-challenge.example.com @1.1.1.1` while Ferrum waits.
+  * Issuance errors are retried after 60 s, then twice as long each time, up to an hour, to stay under the
+    certificate authority's rate limits.
+  * With `ACME_STORE=redis`, only one instance orders; the others log nothing until the certificate appears in Redis
+    and then log `loaded from Redis`.
 
 ## A file change was not applied
 

@@ -52,6 +52,7 @@ Prometheus Operator (`serviceMonitor.enabled=true`).
 | `ferrum_backend_response_seconds` | histogram | `backend` | Time until the last byte (full generation time). |
 | `ferrum_key_requests_total` | counter | `key` | Authenticated `/v1` requests per key name. |
 | `ferrum_key_rate_limited_total` | counter | `key` | Requests refused by that key's quota. |
+| `ferrum_key_token_budget_exceeded_total` | counter | `key` | Requests refused because that key's token budget was used up. |
 | `ferrum_key_prompt_tokens_total`, `ferrum_key_completion_tokens_total` | counter | `key` | Tokens used by the key, as reported by the backends. |
 | `ferrum_backend_prompt_tokens_total`, `ferrum_backend_completion_tokens_total` | counter | `backend` | Tokens processed by the backend. |
 | `ferrum_route_requests_total` | counter | `route` | Requests sent to each [model route](CONFIGURATION.md#routing-by-model-name). `default` is `UPSTREAM_URLS`. |
@@ -79,8 +80,11 @@ Points to know:
 * Only the last 16 KiB of a response are read, so the cost doesn't grow with the length of the answer.
 * Answers from the response cache are not counted again: no tokens were used.
 * A stream cut before its end (client gone, backend error) is not counted, because the usage comes last.
-* Counters live in each instance. In a cluster, sum them in Prometheus. They restart at zero with the process, like
-  every Prometheus counter.
+* Prometheus counters live in each instance. In a cluster, sum them in Prometheus. They restart at zero with the
+  process, like every Prometheus counter.
+* With `REDIS_URL`, each instance also adds its counts to Redis, so [`/_ferrum/usage`](API.md#_ferrumusage) and token
+  budgets see the totals of the whole cluster. These writes happen in the background after the response; if Redis is
+  down they are lost (and counted in `ferrum_redis_errors_total`), the local counters are not.
 
 ### Useful queries
 
@@ -179,8 +183,10 @@ Other events worth watching in the logs:
 
 ## OpenTelemetry traces
 
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` to the HTTP endpoint of an OpenTelemetry collector (or of Jaeger, Grafana Tempo,
-Honeycomb, Datadog and other backends that accept OTLP/HTTP) and Ferrum exports:
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to an OpenTelemetry collector (or to Jaeger, Grafana Tempo, Honeycomb, Datadog and
+other backends that accept OTLP) and Ferrum exports traces over OTLP/HTTP (port 4318), or over OTLP/gRPC (port 4317)
+with `OTEL_EXPORTER_OTLP_PROTOCOL=grpc`. gRPC to an `https://` endpoint uses TLS with the system's trusted roots.
+Ferrum exports:
 
 * a **server span** per request (`POST /v1/*`, `GET static`…) with the method, path, status, client address, request
   id and key name;
@@ -216,6 +222,44 @@ Behaviour worth knowing:
 * The spans follow the OpenTelemetry HTTP and GenAI conventions where they apply (`http.request.method`,
   `http.response.status_code`, `server.address`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`,
   `gen_ai.usage.output_tokens`). Ferrum-specific attributes start with `ferrum.`.
+
+## OpenTelemetry metrics
+
+With `OTEL_METRICS_EXPORTER=otlp`, Ferrum also pushes its metrics to the collector every `OTEL_METRIC_EXPORT_INTERVAL`
+milliseconds (60 s by default), over the same protocol as traces unless `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` says
+otherwise. Use it when you collect everything over OTLP and don't run a Prometheus scraper; `/metrics` keeps working
+either way. The last values are flushed on shutdown.
+
+| Instrument | Type | Attributes |
+|---|---|---|
+| `http.server.request.duration` | histogram, seconds | `http.request.method`, `http.route` (a fixed set such as `/v1/*`), `http.response.status_code` |
+| `ferrum.requests`, `ferrum.proxied`, `ferrum.upstream_errors`, `ferrum.failovers`, `ferrum.rate_limited`, `ferrum.unauthorized`, `ferrum.cache.hits`, `ferrum.cache.misses` | counter | |
+| `ferrum.in_flight`, `ferrum.active_streams` | gauge | |
+| `ferrum.backend.up`, `ferrum.backend.active_requests` | gauge | `server.address` |
+| `ferrum.backend.requests`, `ferrum.backend.errors` | counter | `server.address` |
+| `ferrum.backend.tokens` | counter | `server.address`, `gen_ai.token.type` (`input` or `output`) |
+| `ferrum.route.requests`, `ferrum.route.tokens` | counter | `ferrum.route`, and `gen_ai.token.type` for tokens |
+| `ferrum.key.requests`, `ferrum.key.rate_limited`, `ferrum.key.budget_exceeded`, `ferrum.key.tokens` | counter | `ferrum.key`, and `gen_ai.token.type` for tokens |
+
+Every instrument carries the resource attributes `service.name`, `service.version` and `service.instance.id`, so
+instances of a cluster stay apart. Counters are cumulative.
+
+```yaml
+# Collector receiving traces and metrics over gRPC
+receivers:
+  otlp:
+    protocols:
+      grpc: { endpoint: 0.0.0.0:4317 }
+exporters:
+  otlphttp: { endpoint: http://tempo:4318 }
+  prometheusremotewrite: { endpoint: http://mimir:9009/api/v1/push }
+service:
+  pipelines:
+    traces: { receivers: [otlp], exporters: [otlphttp] }
+    metrics: { receivers: [otlp], exporters: [prometheusremotewrite] }
+```
+
+`scripts/otel-test.sh` checks both protocols against a real collector.
 
 ## Tracing a request across services
 

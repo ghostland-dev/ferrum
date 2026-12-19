@@ -74,6 +74,7 @@ stay active. Request and token counters of a route are kept as long as its patte
 | `API_KEYS_FILE` | | Named keys with roles and quotas, reloaded on change and on `SIGHUP`. See [Keys file](#keys-file). |
 | `ALLOW_ANONYMOUS` | `false` | With no key configured, `/v1/*`, `/metrics` and `/_ferrum/stats` answer `401` unless this is `true`. |
 | `KEY_RATE_LIMIT_RPM` | `0` | Default quota per key in requests per minute. `0` means no quota. A key's `rpm=` option overrides it. |
+| `KEY_TOKEN_BUDGET` | | Default token budget per user key, as `N/hour`, `N/day`, `N/week` or `N/month` (`k` and `m` suffixes allowed, for example `2m/month`). A key's `tokens=` option overrides it. Windows are fixed and in UTC. With `REDIS_URL`, usage is counted across the cluster. |
 | `RATE_LIMIT_RPS` | `20` | Requests per second allowed per client IP on `/v1/*`, burst included. |
 | `TRUST_PROXY` | `false` | Read the client IP from `X-Forwarded-For` and accept an incoming `X-Request-Id`. Only enable it when Ferrum can be reached solely through your proxy, otherwise both headers can be forged. |
 | `CORS_ALLOWED_ORIGINS` | | Origins allowed to call `/v1/*` from a browser, comma separated, or `*`. Empty disables CORS. |
@@ -89,8 +90,12 @@ grafana      sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266
 
 * `name`: letters, digits, `-`, `_` and `.`. It is the label used in metrics, logs and the dashboard; the key itself is never logged.
 * key: the secret itself, or `sha256:` followed by its hash so the file holds no secret. Print the hash with `ferrum hash-key` (it reads the key from standard input, so it stays out of your shell history).
-* `role=admin`: the key can only read `/metrics` and `/_ferrum/stats`.
+* `role=admin`: the key can only read `/metrics`, `/_ferrum/stats` and `/_ferrum/usage`.
 * `rpm=N`: quota in requests per minute for this key.
+* `tokens=N/period`: token budget (prompt plus completion tokens, as reported by the backends). Once used up, the key
+  gets `429` with `x-ratelimit-scope: tokens` until the window ends. `tokens=none` removes the default budget for this key.
+  Usage is only known when a response ends, so the request that crosses the budget completes, and concurrent requests
+  can go a little over.
 
 When the file changes, Ferrum validates it completely before switching. If any line is wrong, the previous keys stay
 active, the error is logged and `ferrum_config_reload_errors_total` increases. Counters and quotas of a key are kept
@@ -104,7 +109,13 @@ are needed.
 
 | Variable | Default | Description |
 |---|---|---|
-| `ACME_DOMAINS` | | Domains of the certificate, comma separated. Each must point to this server. Wildcards are not supported (they need a DNS challenge). |
+| `ACME_DOMAINS` | | Domains of the certificate, comma separated. With TLS-ALPN-01 each must point to this server. Wildcards such as `*.example.com` need `ACME_CHALLENGE=dns-01`. |
+| `ACME_CHALLENGE` | `tls-alpn-01` | `tls-alpn-01` (answered on port 443) or `dns-01` (a TXT record, for wildcards, clusters and private servers). |
+| `ACME_DNS_PROVIDER` | | With `dns-01`: `cloudflare` or `exec`. |
+| `CLOUDFLARE_API_TOKEN` | | Cloudflare API token with Zone:Read and DNS:Edit on the zone. |
+| `ACME_DNS_HOOK` | | With `exec`: a program run as `HOOK set NAME VALUE` and `HOOK unset NAME VALUE` (no shell), where NAME is `_acme-challenge.<domain>`. It must exit `0` once the record is published. 120 s timeout. |
+| `ACME_DNS_WAIT_SECS` | `20` | Wait after setting the records before asking the certificate authority to check them. |
+| `ACME_STORE` | `dir` | `dir` keeps the account and certificate in `ACME_CACHE_DIR`; `redis` keeps them in Redis so a cluster orders one certificate and every instance serves it (needs `dns-01` and `REDIS_URL`). |
 | `ACME_CONTACT` | | Email addresses for the ACME account, comma separated. Let's Encrypt uses them to warn you about problems. `mailto:` is added when missing. |
 | `ACME_CACHE_DIR` | `acme-cache` | Where the account key and certificates are kept. It must be writable and survive restarts, otherwise every restart asks for a new certificate and you will hit the rate limits. |
 | `ACME_DIRECTORY` | `letsencrypt` | `letsencrypt`, `letsencrypt-staging` (for tests: certificates browsers don't trust, much higher limits) or the `https://` URL of another ACME server, such as step-ca. |
@@ -162,7 +173,8 @@ embeddings, classification); a chat with sampling would always return the first 
 ## Tracing (OpenTelemetry)
 
 Tracing is off until an OTLP endpoint is set. Ferrum then exports one span per request and one per backend attempt
-over OTLP/HTTP with protobuf, and sends the W3C `traceparent` header to backends. See
+over OTLP/HTTP with protobuf or OTLP/gRPC, and sends the W3C `traceparent` header to backends. Metrics can be pushed
+over OTLP too. See
 [Observability](OBSERVABILITY.md#opentelemetry-traces).
 
 | Variable | Default | Description |
@@ -172,10 +184,15 @@ over OTLP/HTTP with protobuf, and sends the W3C `traceparent` header to backends
 | `OTEL_EXPORTER_OTLP_HEADERS` | | Extra headers for the collector, for example `authorization=Bearer abc`. |
 | `OTEL_SERVICE_NAME` | `ferrum` | `service.name` of the spans. |
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Share of new traces that are kept, from `0` to `1`. A request that arrives with a sampled trace context from a trusted proxy is always kept. |
-| `OTEL_SDK_DISABLED` | `false` | `true` turns tracing off even when an endpoint is set. |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | `http/protobuf` (port 4318) or `grpc` (port 4317). `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` and `..._METRICS_PROTOCOL` set it per signal. |
+| `OTEL_TRACES_EXPORTER` | `otlp` | `none` turns traces off while keeping metrics. |
+| `OTEL_METRICS_EXPORTER` | `none` | `otlp` pushes the metrics of `/metrics` and an `http.server.request.duration` histogram over OTLP. Off by default so a collector without a metrics pipeline gets nothing unexpected. |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | | Full metrics URL. Takes precedence over `OTEL_EXPORTER_OTLP_ENDPOINT`. |
+| `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | Milliseconds between two metric exports. |
+| `OTEL_SDK_DISABLED` | `false` | `true` turns traces and metrics off even when an endpoint is set. |
 
 Other standard `OTEL_EXPORTER_OTLP_*` and `OTEL_BSP_*` variables (timeouts, batch size, export delay) are honoured.
-gRPC export is not available; use the HTTP port of your collector (4318 by default).
+`http/json` is not supported.
 
 ## Command line
 

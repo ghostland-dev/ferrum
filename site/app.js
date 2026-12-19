@@ -53,7 +53,7 @@
   const script = [
     ["c", "# two GPU backends, one of them is down\n"],
     ["p", "$ "], ["t", "UPSTREAM_URLS=http://gpu1:8000,http://gpu2:8000 API_KEYS=$KEY ./ferrum\n", 18],
-    ["g", "INFO Ferrum 0.4.0 listening on http://0.0.0.0:8080 with 2 backend(s), 0 model route(s), 1 key(s)\n\n"],
+    ["g", "INFO Ferrum 0.5.0 listening on http://0.0.0.0:8080 with 2 backend(s), 0 model route(s), 1 key(s)\n\n"],
     ["p", "$ "], ["t", 'curl -N localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" \\\n    -d \'{"model":"llama3","stream":true,"messages":[...]}\'\n', 14],
     ["c", "ERROR backend http://gpu1:8000 unreachable: connection refused\n"],
     ["", 'data: {"delta":"Rust"}\n', 0, 260], ["", 'data: {"delta":" is"}\n', 0, 160], ["", 'data: {"delta":" memory"}\n', 0, 160],
@@ -273,7 +273,7 @@
   /* ───────── configuration generator ───────── */
   const form = $("#cfg");
   const DEF = { BIND: "0.0.0.0:8080", PUBLIC_DIR: "public", RATE_LIMIT_RPS: "20", BACKEND_COOLDOWN_SECS: "10", MAX_CONCURRENCY: "1024", MAX_BODY_BYTES: "10485760", RUST_LOG: "info", TRUST_PROXY: "false",
-    LB_STRATEGY: "round_robin", HEALTH_CHECK_INTERVAL_SECS: "0", HEALTH_CHECK_PATH: "/", KEY_RATE_LIMIT_RPM: "0", DRAIN_SECS: "0", LOG_FORMAT: "text" };
+    LB_STRATEGY: "round_robin", HEALTH_CHECK_INTERVAL_SECS: "0", HEALTH_CHECK_PATH: "/", KEY_RATE_LIMIT_RPM: "0", DRAIN_SECS: "0", LOG_FORMAT: "text", OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf" };
   const SECRET = ["API_KEYS", "ADMIN_KEYS", "UPSTREAM_API_KEY", "REDIS_URL"];
   const lines = (s) => s.split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
   const num = (f, k, min, d) => String(Math.max(min, Number.isFinite(+f.get(k)) && f.get(k) !== "" ? Math.floor(+f.get(k)) : d));
@@ -291,10 +291,13 @@
       HEALTH_CHECK_PATH: t("HEALTH_CHECK_PATH") || "/",
       RATE_LIMIT_RPS: num(f, "RATE_LIMIT_RPS", 1, 20),
       KEY_RATE_LIMIT_RPM: num(f, "KEY_RATE_LIMIT_RPM", 0, 0),
+      KEY_TOKEN_BUDGET: t("KEY_TOKEN_BUDGET"),
       REDIS_URL: t("REDIS_URL"),
       MODEL_ROUTES: (f.get("MODEL_ROUTES") || "").split("\n").map((x) => x.trim()).filter(Boolean).join("; "),
       ACME_DOMAINS: lines(t("ACME_DOMAINS")).join(","),
       OTEL_EXPORTER_OTLP_ENDPOINT: t("OTEL_EXPORTER_OTLP_ENDPOINT"),
+      OTEL_EXPORTER_OTLP_PROTOCOL: t("OTEL_EXPORTER_OTLP_ENDPOINT") ? f.get("OTEL_EXPORTER_OTLP_PROTOCOL") : "",
+      OTEL_METRICS_EXPORTER: t("OTEL_EXPORTER_OTLP_ENDPOINT") && f.get("OTEL_METRICS") ? "otlp" : "",
       TLS_CERT_FILE: t("TLS_CERT_FILE"),
       TLS_KEY_FILE: t("TLS_KEY_FILE"),
       BACKEND_COOLDOWN_SECS: num(f, "BACKEND_COOLDOWN_SECS", 1, 10),
@@ -308,7 +311,7 @@
     };
   }
   const order = ["BIND", "PUBLIC_DIR", "ACME_DOMAINS", "TLS_CERT_FILE", "TLS_KEY_FILE", "UPSTREAM_URLS", "UPSTREAM_API_KEY", "MODEL_ROUTES", "LB_STRATEGY", "BACKEND_COOLDOWN_SECS", "HEALTH_CHECK_INTERVAL_SECS", "HEALTH_CHECK_PATH",
-    "API_KEYS", "ADMIN_KEYS", "KEY_RATE_LIMIT_RPM", "RATE_LIMIT_RPS", "TRUST_PROXY", "REDIS_URL", "MAX_CONCURRENCY", "MAX_BODY_BYTES", "DRAIN_SECS", "LOG_FORMAT", "RUST_LOG", "OTEL_EXPORTER_OTLP_ENDPOINT"];
+    "API_KEYS", "ADMIN_KEYS", "KEY_RATE_LIMIT_RPM", "KEY_TOKEN_BUDGET", "RATE_LIMIT_RPS", "TRUST_PROXY", "REDIS_URL", "MAX_CONCURRENCY", "MAX_BODY_BYTES", "DRAIN_SECS", "LOG_FORMAT", "RUST_LOG", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL", "OTEL_METRICS_EXPORTER"];
   const changed = (v, all = false) => order.filter((k) => v[k] !== "" && (all || k === "UPSTREAM_URLS" || k === "API_KEYS" || v[k] !== DEF[k]));
   const q = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
   const port = (v) => (v.BIND.split(":").pop() || "8080");
@@ -318,11 +321,11 @@
     { label: "Shell", gen: (v) => changed(v).map((k) => `${k}=${q(v[k])}`).join(" \\\n") + " \\\n./ferrum" },
     { label: "docker run", gen: (v) => {
       const env = changed(v).filter((k) => k !== "BIND" && k !== "PUBLIC_DIR").map((k) => `  -e ${k}=${q(v[k])} \\`);
-      return [`docker run -d --name ferrum -p ${port(v)}:8080 \\`, ...env, `  -v "$PWD/${v.PUBLIC_DIR}:/public:ro" \\`, `  --read-only --cap-drop ALL \\`, `  ghcr.io/ghostland-dev/ferrum:0.4.0`].join("\n");
+      return [`docker run -d --name ferrum -p ${port(v)}:8080 \\`, ...env, `  -v "$PWD/${v.PUBLIC_DIR}:/public:ro" \\`, `  --read-only --cap-drop ALL \\`, `  ghcr.io/ghostland-dev/ferrum:0.5.0`].join("\n");
     } },
     { label: "Compose", gen: (v) => {
       const env = changed(v).filter((k) => k !== "BIND" && k !== "PUBLIC_DIR").map((k) => `      ${k}: "${v[k].replace(/"/g, '\\"')}"`);
-      return ["services:", "  ferrum:", "    image: ghcr.io/ghostland-dev/ferrum:0.4.0", `    ports: ["${port(v)}:8080"]`, "    environment:", ...env, `    volumes: ["./${v.PUBLIC_DIR}:/public:ro"]`, "    read_only: true", "    cap_drop: [ALL]", '    security_opt: ["no-new-privileges:true"]', "    restart: unless-stopped"].join("\n");
+      return ["services:", "  ferrum:", "    image: ghcr.io/ghostland-dev/ferrum:0.5.0", `    ports: ["${port(v)}:8080"]`, "    environment:", ...env, `    volumes: ["./${v.PUBLIC_DIR}:/public:ro"]`, "    read_only: true", "    cap_drop: [ALL]", '    security_opt: ["no-new-privileges:true"]', "    restart: unless-stopped"].join("\n");
     } },
     { label: "systemd", gen: (v) => ["# /etc/ferrum/ferrum.env  (read by deploy/ferrum.service)", ...changed(v, true).filter((k) => k !== "PUBLIC_DIR").map((k) => `${k}=${v[k]}`), ...(v.ACME_DOMAINS ? ["ACME_CACHE_DIR=/var/lib/ferrum/acme", "# and uncomment StateDirectory=ferrum and AmbientCapabilities in the unit"] : []), "", "# then:", "sudo ferrum --check-config && sudo systemctl enable --now ferrum", "# after editing keys or backends:", "sudo systemctl reload ferrum"].join("\n") },
     { label: "Kubernetes", gen: (v) => {
@@ -363,7 +366,10 @@
       }
     }
     if (v.OTEL_EXPORTER_OTLP_ENDPOINT && !/^https?:\/\//.test(v.OTEL_EXPORTER_OTLP_ENDPOINT)) w.push("OTEL_EXPORTER_OTLP_ENDPOINT must start with http:// or https://.");
-    if (/:4317\b/.test(v.OTEL_EXPORTER_OTLP_ENDPOINT)) w.push("Port 4317 is the collector's gRPC port. Ferrum exports over HTTP: use port 4318.");
+    if (/:4317\b/.test(v.OTEL_EXPORTER_OTLP_ENDPOINT) && v.OTEL_EXPORTER_OTLP_PROTOCOL !== "grpc") w.push("Port 4317 is the collector's gRPC port: choose the grpc protocol, or use port 4318.");
+    if (/:4318\b/.test(v.OTEL_EXPORTER_OTLP_ENDPOINT) && v.OTEL_EXPORTER_OTLP_PROTOCOL === "grpc") w.push("Port 4318 is the collector's HTTP port: use 4317 for gRPC.");
+    if (v.KEY_TOKEN_BUDGET && v.KEY_TOKEN_BUDGET !== "none" && !/^\d+(\.\d+)?[kKmMgGbB]?\s*\/\s*(hour|day|week|month|h|d|w|m)$/.test(v.KEY_TOKEN_BUDGET)) w.push("KEY_TOKEN_BUDGET looks like 2m/month, 50k/day or 100000/hour.");
+    if (v.KEY_TOKEN_BUDGET && !v.REDIS_URL && ["Kubernetes", "Compose"].includes(target.label)) w.push("Without REDIS_URL each instance counts token budgets on its own: N instances allow up to N times the budget.");
     if (v.TRUST_PROXY === "true" && v.BIND.startsWith("0.0.0.0")) w.push("TRUST_PROXY is on while listening on every interface. Anyone who reaches Ferrum directly can forge X-Forwarded-For. Bind to 127.0.0.1 or firewall the port.");
     if (v.REDIS_URL && !/^(rediss?|unix):\/\//.test(v.REDIS_URL)) w.push("REDIS_URL must start with redis://, rediss:// or unix://.");
     if (target.label === "Kubernetes" && v.DRAIN_SECS === "0") w.push("Set a drain of 5 to 10 seconds so rolling updates drop no request.");
@@ -399,13 +405,15 @@
     { path: "/v1/*", method: "ANY", access: "user key", desc: "Proxied to the AI backends with load balancing and failover. Authentication runs first, then the key's quota and the per-IP limit. With model routes, the model field of the JSON body picks the backend pool. Request bodies up to MAX_BODY_BYTES; responses are streamed without buffering, and the token usage at their end is counted. The request id, and the traceparent when tracing is on, are forwarded to the backend.",
       curl: 'curl -N localhost:8080/v1/chat/completions \\\n  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \\\n  -d \'{"model":"llama3","stream":true,"messages":[...]}\'',
       res: "HTTP/2 200\ncontent-type: text/event-stream\nx-accel-buffering: no\nx-request-id: a1b2c3-19b3f-7\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n…",
-      codes: "Backend status passed through. 401 missing or bad key, 403 admin key, 404 model_not_found in strict routing mode, 408 no headers in time, 413 too large, 429 quota or rate limit (see x-ratelimit-scope), 502 no backend, 503 overloaded." },
+      codes: "Backend status passed through. 401 missing or bad key, 403 admin key, 404 model_not_found in strict routing mode, 408 no headers in time, 413 too large, 429 quota, token budget or rate limit (see x-ratelimit-scope), 502 no backend, 503 overloaded." },
     { path: "/healthz", method: "GET", access: "public", desc: "Liveness probe. Always ok while the process is serving. Not written to the access log.", curl: "curl -i localhost:8080/healthz", res: "HTTP/1.1 200 OK\n\nok", codes: "200" },
     { path: "/readyz", method: "GET", access: "public", desc: "Readiness probe. 503 while the instance drains after SIGTERM. With health checks on, 200 while at least one backend is healthy; otherwise 200 as soon as one backend answers within HEALTH_CHECK_TIMEOUT_SECS.", curl: "curl -i localhost:8080/readyz", res: "HTTP/1.1 200 OK\n\nready", codes: "200 ready, 503 draining or no backend" },
     { path: "/metrics", method: "GET", access: "admin key", desc: "Prometheus format: histograms, per-backend and per-key series, cache, Redis and reload counters. Needs an admin key once ADMIN_KEYS is set.", curl: 'curl localhost:8080/metrics -H "Authorization: Bearer $ADMIN_KEY"',
       res: "ferrum_requests_total 1042\nferrum_active_streams 5\nferrum_backend_up{backend=\"http://gpu1:8000\"} 0\nferrum_backend_active_requests{backend=\"http://gpu2:8000\"} 5\nferrum_backend_ttfb_seconds_bucket{backend=\"http://gpu2:8000\",le=\"0.5\"} 431\nferrum_key_requests_total{key=\"web-app\"} 300\nferrum_key_completion_tokens_total{key=\"web-app\"} 17400\nferrum_route_requests_total{route=\"llama3*\"} 212", codes: "200, 401, 403 with a user key" },
     { path: "/_ferrum/stats", method: "GET", access: "admin key", desc: "The same data as JSON. The dashboard polls it every 2 seconds.", curl: 'curl localhost:8080/_ferrum/stats -H "Authorization: Bearer $ADMIN_KEY"',
-      res: '{"version":"0.4.0","instance":"a1b2c3","draining":false,\n "requests":1042,"active_streams":5,"failovers":3,\n "shared_limits":true,"tracing":true,"completion_tokens":51022,...\n "backends":[{"url":"http://gpu1:8000","up":false,"active":0,...},\n            {"url":"http://gpu2:8000","up":true,"active":5,"ttfb_p95":0.5}],\n "routes":[{"name":"default","requests":880,...}],\n "keys":[{"name":"web-app","requests":300,"rate_limited":2,\n          "prompt_tokens":61200,"completion_tokens":17400}]}', codes: "200, 401, 403 with a user key" },
+      res: '{"version":"0.5.0","instance":"a1b2c3","draining":false,\n "requests":1042,"active_streams":5,"failovers":3,\n "shared_limits":true,"tracing":true,"completion_tokens":51022,...\n "backends":[{"url":"http://gpu1:8000","up":false,"active":0,...},\n            {"url":"http://gpu2:8000","up":true,"active":5,"ttfb_p95":0.5}],\n "routes":[{"name":"default","requests":880,...}],\n "keys":[{"name":"web-app","requests":300,"rate_limited":2,"budget_exceeded":0,\n          "prompt_tokens":61200,"completion_tokens":17400}]}', codes: "200, 401, 403 with a user key" },
+    { path: "/_ferrum/usage", method: "GET", access: "admin key", desc: "Tokens used by each user key and the state of its budget. With REDIS_URL, totals for the whole cluster (scope cluster); otherwise this instance since it started.", curl: 'curl localhost:8080/_ferrum/usage -H "Authorization: Bearer $ADMIN_KEY"',
+      res: '{"scope":"cluster","keys":[\n {"name":"web-app","prompt_tokens":1712004,"completion_tokens":288413,\n  "budget":{"tokens":2000000,"period":"month","used":2000417,\n            "remaining":0,"resets_at":1798761600}},\n {"name":"ci","prompt_tokens":51200,"completion_tokens":9100,"budget":null}]}', codes: "200, 401, 403 with a user key" },
     { path: "/_ferrum", method: "GET", access: "public", desc: "Built-in dashboard. The page itself contains no data; paste a key in the page to load /_ferrum/stats. The key is kept in sessionStorage only. DASHBOARD=false removes it.", curl: "open http://localhost:8080/_ferrum", res: "HTML page (no inline script, CSP-compatible)", codes: "200" },
     { path: "/*", method: "GET", access: "public", desc: "Everything else is served from PUBLIC_DIR, with precompressed .br and .gz files when present, on-the-fly compression otherwise, and index.html as the fallback for client-side routes.", curl: "curl -I localhost:8080/some/spa/route", res: "HTTP/1.1 200 OK\ncontent-type: text/html\ncontent-security-policy: default-src 'self'; …\nx-frame-options: DENY\nstrict-transport-security: max-age=63072000; includeSubDomains", codes: "200, 304, 405 for other methods" },
   ];
@@ -431,10 +439,10 @@
     ["Static site with SPA fallback", "yyy--"], ["Streaming AI reverse proxy", "ypyy-"], ["Failover across model backends", "ypyy-"],
     ["Active health checks", "ypyp-"], ["Least-connections balancing", "yyyy-"], ["API keys with roles", "yppy-"],
     ["Per-key quotas", "yppy-"], ["Rate limits shared across instances", "yppy-"], ["Live reload of keys and backends", "yyyy-"],
-    ["Routing by model name", "yppy-"], ["Token usage per key", "y--y-"],
-    ["HTTPS with your certificate", "yyyp-"], ["Automatic certificates (ACME)", "ypy--"], ["Prometheus metrics", "ypyp-"],
+    ["Routing by model name", "yppy-"], ["Token usage per key", "y--y-"], ["Token budgets per key", "y--y-"],
+    ["HTTPS with your certificate", "yyyp-"], ["Automatic certificates (ACME)", "ypy--"], ["Wildcard certificates (DNS-01)", "y-p--"], ["Prometheus metrics", "ypyp-"],
     ["OpenTelemetry traces", "ypyy-"],
-    ["Built-in dashboard", "y--y-"], ["Spend tracking and budgets", "---y-"], ["Translation between provider APIs", "---y-"],
+    ["Built-in dashboard", "y--y-"], ["Spend tracking in money", "---y-"], ["Translation between provider APIs", "---y-"],
     ["Single binary, no runtime", "yyy-y"],
   ];
   const sym = { y: ["✓", "y", "built in"], p: ["◐", "p", "with extra configuration, paid editions or plugins"], "-": ["✗", "n", "not provided"] };
@@ -446,9 +454,9 @@
 
   /* ───────── status board ───────── */
   const status = {
-    available: [["Static files and SPA fallback", "gzip, brotli, zstd, precompressed files"], ["Streaming /v1/* proxy", "round-robin, least-connections, failover"], ["Active health checks", "backends taken out and brought back on their own"], ["Keys for teams", "named, hashed, roles, per-key quotas"], ["Cluster-wide limits", "per IP and per key, shared through Redis"], ["Live reload and drain", "keys, backends, routes, certificate; graceful SIGTERM"], ["Native HTTPS", "TLS 1.2 and 1.3, HTTP/2, rustls"], ["Observability", "histograms, per-backend and per-key metrics, JSON logs"], ["Packaging", "static binaries, Docker image, Kubernetes, Helm, alerts"], ["Routing by model name", "exact names and prefixes, strict mode"], ["Token usage per key", "per key, backend and route, from backend answers"], ["OpenTelemetry traces", "edge to model server, W3C trace context"], ["Automatic certificates", "ACME TLS-ALPN-01, single instance"]],
-    next: [["Token budgets per key", "refuse a key after N tokens in a period"], ["Cluster-wide token counts", "shared through Redis"]],
-    planned: [["OTLP over gRPC", "and OpenTelemetry metrics"], ["DNS-01 challenge", "wildcard certificates and clusters"]],
+    available: [["Static files and SPA fallback", "gzip, brotli, zstd, precompressed files"], ["Streaming /v1/* proxy", "round-robin, least-connections, failover"], ["Active health checks", "backends taken out and brought back on their own"], ["Keys for teams", "named, hashed, roles, per-key quotas"], ["Cluster-wide limits", "per IP and per key, shared through Redis"], ["Live reload and drain", "keys, backends, routes, certificate; graceful SIGTERM"], ["Native HTTPS", "TLS 1.2 and 1.3, HTTP/2, rustls"], ["Observability", "histograms, per-backend and per-key metrics, JSON logs"], ["Packaging", "static binaries, Docker image, Kubernetes, Helm, alerts"], ["Routing by model name", "exact names and prefixes, strict mode"], ["Token usage per key", "per key, backend and route, from backend answers"], ["Token budgets per key", "hour, day, week or month, OpenAI-style 429"], ["Cluster-wide token counts", "shared through Redis, /_ferrum/usage"], ["OpenTelemetry", "traces and metrics, OTLP over HTTP or gRPC"], ["Automatic certificates", "TLS-ALPN-01, and DNS-01 with wildcards"], ["Certificates for clusters", "one order, shared through Redis"]],
+    next: [["More DNS providers", "Route 53 and RFC 2136 built in"]],
+    planned: [["Budgets per model route", "and a metric when a key nears its budget"]],
   };
   for (const [k, items] of Object.entries(status)) $(`#st-${k}`).replaceChildren(...items.map(([t, s]) => h("li", {}, t, h("small", { text: s }))));
 

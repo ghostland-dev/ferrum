@@ -74,9 +74,9 @@
       <article class="card"><b>07</b><h3>Native HTTPS</h3><p>TLS 1.2 and 1.3 with HTTP/2 through rustls, post-quantum key exchange offered first. Certificates renewed on disk are picked up on their own.</p></article>
       <article class="card"><b>08</b><h3>Observability included</h3><p>Latency histograms per backend, counters per key, JSON access logs with request and trace ids, and a live dashboard.</p></article>
       <article class="card"><b>09</b><h3>Routing by model name</h3><p>One URL, several pools. <code>llama3.1:70b</code> goes to the GPU servers, <code>text-embedding-*</code> to CPU servers, each with its own balancing and failover.</p></article>
-      <article class="card"><b>10</b><h3>Token usage per key</h3><p>Prompt and completion tokens read from the backends' own answers, counted per key, backend and route. Nothing estimated.</p></article>
-      <article class="card"><b>11</b><h3>Automatic certificates</h3><p>Set <code>ACME_DOMAINS</code> and Ferrum gets its certificate from Let's Encrypt on port 443 and renews it before it expires. No certbot, no port 80.</p></article>
-      <article class="card"><b>12</b><h3>Traces to the model server</h3><p>OpenTelemetry spans for each request and each backend attempt, with the W3C <code>traceparent</code> sent on so vLLM's own spans join the trace.</p></article>
+      <article class="card"><b>10</b><h3>Token usage and budgets</h3><p>Prompt and completion tokens read from the backends' own answers, counted per key, backend and route. Give a key <code>tokens=2m/month</code> and it gets an OpenAI-style <code>429</code> once they're used, across the whole cluster with Redis.</p></article>
+      <article class="card"><b>11</b><h3>Automatic certificates</h3><p>Set <code>ACME_DOMAINS</code> and Ferrum gets its certificate from Let's Encrypt and renews it. With DNS-01 (Cloudflare or your own script): wildcards, private servers, and one certificate shared by a cluster.</p></article>
+      <article class="card"><b>12</b><h3>OpenTelemetry, traces and metrics</h3><p>Spans for each request and backend attempt, with the W3C <code>traceparent</code> sent on so vLLM's own spans join the trace. Metrics pushed over OTLP too, by HTTP or gRPC.</p></article>
     </div>
   </div>
 </section>
@@ -158,9 +158,10 @@
           <label>Health check path <small>HEALTH_CHECK_PATH</small><input name="HEALTH_CHECK_PATH" value="/"></label>
           <label>Quota per key (req/min) <small>KEY_RATE_LIMIT_RPM, 0 = none</small><input name="KEY_RATE_LIMIT_RPM" type="number" min="0" value="0"></label>
         </div>
+        <label>Token budget per key <small>KEY_TOKEN_BUDGET, e.g. 2m/month or 50k/day</small><input name="KEY_TOKEN_BUDGET" placeholder="none (optional)"></label>
         <label>Admin key <small>for Prometheus and the dashboard only (ADMIN_KEYS)</small><input name="ADMIN_KEYS" placeholder="recommended">
           <button type="button" class="link" id="gen-admin">+ generate</button></label>
-        <label>Redis <small>shares limits across instances (REDIS_URL)</small><input name="REDIS_URL" placeholder="redis://redis:6379 (optional)"></label>
+        <label>Redis <small>shares limits, budgets and certificates across instances (REDIS_URL)</small><input name="REDIS_URL" placeholder="redis://redis:6379 (optional)"></label>
         <label>Model routes <small>pattern and backends, one route per line (MODEL_ROUTES)</small>
           <textarea name="MODEL_ROUTES" rows="2" placeholder="llama3.1:70b http://gpu1:8000,http://gpu2:8000 (optional)"></textarea></label>
         <label>Automatic HTTPS <small>domains for Let's Encrypt (ACME_DOMAINS)</small><input name="ACME_DOMAINS" placeholder="ai.example.com (optional)"></label>
@@ -168,7 +169,12 @@
           <label>TLS certificate <small>or your own (TLS_CERT_FILE)</small><input name="TLS_CERT_FILE" placeholder="optional"></label>
           <label>TLS key <small>TLS_KEY_FILE</small><input name="TLS_KEY_FILE" placeholder="optional"></label>
         </div>
-        <label>Traces <small>OpenTelemetry collector, HTTP (OTEL_EXPORTER_OTLP_ENDPOINT)</small><input name="OTEL_EXPORTER_OTLP_ENDPOINT" placeholder="http://otel-collector:4318 (optional)"></label>
+        <div class="row">
+          <label>OpenTelemetry <small>collector (OTEL_EXPORTER_OTLP_ENDPOINT)</small><input name="OTEL_EXPORTER_OTLP_ENDPOINT" placeholder="http://otel-collector:4318 (optional)"></label>
+          <label>OTLP protocol <small>OTEL_EXPORTER_OTLP_PROTOCOL</small>
+            <select name="OTEL_EXPORTER_OTLP_PROTOCOL"><option value="http/protobuf">http/protobuf (4318)</option><option value="grpc">grpc (4317)</option></select></label>
+        </div>
+        <label class="check"><input type="checkbox" name="OTEL_METRICS"> Push metrics over OTLP too <small>OTEL_METRICS_EXPORTER=otlp</small></label>
         <label>Upstream key <small>sent to backends, never to clients (UPSTREAM_API_KEY)</small><input name="UPSTREAM_API_KEY" placeholder="optional"></label>
         <div class="row">
           <label>Drain on shutdown (s) <small>DRAIN_SECS</small><input name="DRAIN_SECS" type="number" min="0" value="0"></label>
@@ -253,12 +259,12 @@ docker compose exec ollama ollama pull llama3</code></pre>
   <div class="wrap">
     <p class="eyebrow">Honest comparison</p>
     <h2>How Ferrum compares</h2>
-    <p class="sub">Built-in features without third-party plugins, as of Ferrum 0.4. <span class="y">✓</span> built in, <span class="p">◐</span> possible with extra configuration, modules, paid editions or plugins, <span class="n">✗</span> not provided.</p>
+    <p class="sub">Built-in features without third-party plugins, as of Ferrum 0.5. <span class="y">✓</span> built in, <span class="p">◐</span> possible with extra configuration, modules, paid editions or plugins, <span class="n">✗</span> not provided.</p>
     <div class="table-wrap">
       <table class="tbl cmp" id="cmp"></table>
     </div>
     <div class="callout">
-      <b>When to pick something else.</b> For spend tracking, per-user budgets or one API over dozens of cloud providers, use LiteLLM. For automatic certificates, put Caddy in front or use cert-manager. Ferrum is a pass-through gateway for OpenAI-compatible backends, not a translation layer.
+      <b>When to pick something else.</b> For spend tracking in money or one API over dozens of cloud providers, use LiteLLM. Ferrum counts and limits tokens but doesn't price them. For DNS-01 with a provider other than Cloudflare you write a small hook script; cert-manager supports many more out of the box. Ferrum is a pass-through gateway for OpenAI-compatible backends, not a translation layer.
     </div>
   </div>
 </section>
@@ -272,6 +278,7 @@ docker compose exec ollama ollama pull llama3</code></pre>
       <article class="card"><h3>Shared limits</h3><p>Set <code>REDIS_URL</code> and per-IP limits and per-key quotas apply to the whole cluster, with one atomic Redis call per request and a 250&nbsp;ms timeout.</p></article>
       <article class="card"><h3>Rolling updates</h3><p>On <code>SIGTERM</code>, <code>/readyz</code> turns 503 for <code>DRAIN_SECS</code>, then streams in progress get time to finish. No request is dropped.</p></article>
       <article class="card"><h3>Readiness that means something</h3><p><code>/readyz</code> follows the health checks, so a node that lost all its GPUs leaves the rotation until one comes back.</p></article>
+      <article class="card"><h3>Shared budgets and certificates</h3><p>With Redis, token budgets hold for the whole cluster and <code>/_ferrum/usage</code> shows cluster totals. With DNS-01 and <code>ACME_STORE=redis</code>, one instance orders the certificate and all serve it.</p></article>
       <article class="card"><h3>Ready-made manifests</h3><p>Kubernetes Deployment, Service, PodDisruptionBudget and autoscaler, a Helm chart, Prometheus alerts, all checked in CI.</p></article>
     </div>
     <div class="code-box" style="margin-top:20px"><button class="copy" type="button" data-copy="k8s-code">Copy</button><pre><code id="k8s-code">kubectl create secret generic ferrum-keys --from-file=keys=./keys \
@@ -291,12 +298,12 @@ helm install ferrum deploy/helm/ferrum --set keys.existingSecret=ferrum-keys</co
     <h2>What works today, what's being built</h2>
     <p class="sub">Everything in <i>Available</i> is implemented and covered by the end-to-end test suite (<code>scripts/smoke.sh</code>), which runs the real binary against real processes on every commit. Breaking changes before 1.0 are listed in the changelog.</p>
     <div class="board">
-      <div class="col ok"><h3>Available <span>v0.4</span></h3><ul id="st-available"></ul></div>
+      <div class="col ok"><h3>Available <span>v0.5</span></h3><ul id="st-available"></ul></div>
       <div class="col wip"><h3>Next up <span>building</span></h3><ul id="st-next"></ul></div>
       <div class="col plan"><h3>Planned <span>later</span></h3><ul id="st-planned"></ul></div>
     </div>
     <div class="callout">
-      <b>Known limitations.</b> Automatic certificates work for one instance with port 443 reachable (no wildcards, no clusters). Token counts come from the backends, so a server that doesn't report usage isn't counted, and counters are per instance. Traces are exported over OTLP/HTTP only. <code>/v1/*</code> bodies are held in memory up to <code>MAX_BODY_BYTES</code>. Shared limits use fixed windows, which can briefly allow up to twice the limit at a window boundary. The response cache is per instance. No independent security audit yet.
+      <b>Known limitations.</b> DNS-01 has Cloudflare built in; other DNS providers need a hook script. Certificates kept in Redis are not encrypted, so Redis must be private. Token counts come from the backends, so a server that doesn't report usage isn't counted, and budgets are charged when a response ends, so requests in flight can go over them. <code>/v1/*</code> bodies are held in memory up to <code>MAX_BODY_BYTES</code>. Shared limits use fixed windows, which can briefly allow up to twice the limit at a window boundary. The response cache is per instance. No independent security audit yet.
     </div>
   </div>
 </section>

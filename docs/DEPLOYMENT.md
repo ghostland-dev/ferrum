@@ -16,10 +16,10 @@ Each [release](https://github.com/ghostland-dev/ferrum/releases) has Linux binar
 linked with musl so they run on any distribution, plus a `SHA256SUMS` file.
 
 ```bash
-curl -LO https://github.com/ghostland-dev/ferrum/releases/download/v0.4.0/ferrum-0.4.0-x86_64-linux.tar.gz
-curl -LO https://github.com/ghostland-dev/ferrum/releases/download/v0.4.0/SHA256SUMS
+curl -LO https://github.com/ghostland-dev/ferrum/releases/download/v0.5.0/ferrum-0.5.0-x86_64-linux.tar.gz
+curl -LO https://github.com/ghostland-dev/ferrum/releases/download/v0.5.0/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing
-tar xzf ferrum-0.4.0-x86_64-linux.tar.gz
+tar xzf ferrum-0.5.0-x86_64-linux.tar.gz
 ./ferrum --version
 ```
 
@@ -31,7 +31,7 @@ docker run -d --name ferrum -p 8080:8080 \
   -e UPSTREAM_URLS=http://host.docker.internal:11434 \
   --add-host host.docker.internal:host-gateway \
   --read-only --cap-drop ALL \
-  ghcr.io/ghostland-dev/ferrum:0.4.0
+  ghcr.io/ghostland-dev/ferrum:0.5.0
 ```
 
 The image is built on distroless (no shell, no package manager), runs as a non-root user, logs in JSON and has a
@@ -121,6 +121,39 @@ Keep `ACME_CACHE_DIR` on persistent storage: in Docker, a volume (`-v ferrum-acm
 systemd unit, `StateDirectory=ferrum` gives you `/var/lib/ferrum`. Renewal happens in the background about 30 days
 before expiry, with no restart. Behind a cloud load balancer or an ingress that terminates TLS, this mode can't work:
 use the load balancer's certificates or cert-manager instead.
+
+### Wildcard certificates, private servers and clusters (DNS-01)
+
+With `ACME_CHALLENGE=dns-01`, Ferrum proves control of the domain with a TXT record instead of a connection on port
+443. The server doesn't need to be reachable from the internet, wildcard names work, and with `ACME_STORE=redis`
+several instances share one certificate (see [Clustering](CLUSTERING.md#https-in-a-cluster)).
+
+```bash
+# Cloudflare: token with Zone:Read and DNS:Edit
+ACME_DOMAINS='*.ai.example.com,ai.example.com' ACME_CHALLENGE=dns-01 \
+ACME_DNS_PROVIDER=cloudflare CLOUDFLARE_API_TOKEN=... ACME_CONTACT=ops@example.com ferrum
+
+# Any other DNS: your own program
+ACME_DOMAINS=ai.internal.example.com ACME_CHALLENGE=dns-01 \
+ACME_DNS_PROVIDER=exec ACME_DNS_HOOK=/etc/ferrum/dns-hook.sh ferrum
+```
+
+The hook is called as `dns-hook.sh set _acme-challenge.ai.internal.example.com <value>` and later with `unset` and the
+same arguments. For a wildcard and its base name, `set` is called twice for the same name with two values; both
+records must exist at the same time. An example with `nsupdate` (RFC 2136):
+
+```sh
+#!/bin/sh
+# dns-hook.sh: set|unset NAME VALUE
+case "$1" in
+  set)   op="update add $2. 60 IN TXT \"$3\"" ;;
+  unset) op="update delete $2. 60 IN TXT \"$3\"" ;;
+esac
+printf 'server ns1.example.com\n%s\nsend\n' "$op" | nsupdate -k /etc/ferrum/tsig.key
+```
+
+`ACME_DNS_WAIT_SECS` (20 s) is the pause between setting the records and asking the certificate authority to check
+them; raise it if your DNS takes longer to publish changes.
 
 ### Your own certificate in Ferrum
 

@@ -13,7 +13,9 @@ load balancer. This page covers what is shared, what isn't, and how to roll out 
 | Response cache | Per instance | Per instance |
 | Metrics | Per instance, labelled with `instance` in `ferrum_build_info` | Same; aggregate them in Prometheus |
 | Keys, backends, model routes | Read from the environment and files on each instance | Same; distribute the files with a ConfigMap, Secret or config management |
-| Token counters | Per instance | Per instance; sum them in Prometheus |
+| Token counters | Per instance | Prometheus counters per instance; `/_ferrum/usage` shows cluster totals kept in Redis |
+| Token budgets (`tokens=`) | Per instance: with N instances a key can use up to N × its budget | Shared: the budget applies to the whole cluster |
+| Automatic certificates | One instance only (TLS-ALPN-01), or each instance orders its own (DNS-01) | With `ACME_CHALLENGE=dns-01` and `ACME_STORE=redis`: one certificate for the cluster |
 | Traces | Each instance exports its own spans | Same; spans of one request share a trace id across instances and backends |
 
 ## Shared limits with Redis
@@ -32,6 +34,10 @@ REDIS_URL=redis://redis.internal:6379 RATE_LIMIT_RPS=20 KEY_RATE_LIMIT_RPM=600 .
   serving; `REDIS_FAIL_OPEN=false` answers `503 rate limiter unavailable` instead. Watch `ferrum_redis_errors_total`
   and `ferrum_shared_limits`.
 * Ferrum reconnects automatically, with a backoff of up to 10 seconds.
+* Token budgets read the key's window counter (`ferrum:tokens:<name>:<period>:<id>`) before each request and add the
+  tokens of each response to it afterwards, in the background. Counts kept in Redis are therefore slightly behind
+  during bursts, and a key can go a little over its budget across the cluster. Totals per key are kept in the hash
+  `ferrum:usage:<name>`.
 
 Any Redis-compatible server works (Redis, Valkey, KeyDB, managed services such as ElastiCache or Memorystore).
 
@@ -70,9 +76,25 @@ the new ones. When you rotate a key, add the new one first, move clients over, t
 Terminate TLS at your load balancer or ingress (with cert-manager in Kubernetes), or give each instance the same
 certificate files through a Secret: Ferrum reloads them when they change.
 
-Automatic certificates (`ACME_DOMAINS`) are meant for a single instance. With several instances behind one name, the
-certificate authority's validation connection can reach an instance other than the one that placed the order, and
-issuance fails. Sharing `ACME_CACHE_DIR` between instances does not fix this.
+With the default TLS-ALPN-01 challenge, automatic certificates are meant for a single instance: with several
+instances behind one name, the certificate authority's validation connection can reach an instance other than the one
+that placed the order, and issuance fails.
+
+The DNS-01 challenge doesn't have this problem, because the proof is a DNS record, not a connection. With Redis, the
+instances also share the certificate:
+
+```bash
+ACME_DOMAINS='*.ai.example.com,ai.example.com' ACME_CHALLENGE=dns-01 \
+ACME_DNS_PROVIDER=cloudflare CLOUDFLARE_API_TOKEN=... \
+ACME_STORE=redis REDIS_URL=rediss://:password@redis.internal:6380 ./ferrum
+```
+
+* The instance that finds no valid certificate takes a lock in Redis (`ferrum:acme:lock:<id>`, expires after 10
+  minutes), orders the certificate and stores it with the ACME account in `ferrum:acme:*`. The others wait and load it.
+* Every instance checks Redis at least once an hour, so a renewal made by one is picked up by all.
+* Renewal starts after two thirds of the certificate's lifetime (day 60 of 90).
+* An instance that starts while Redis is down retries; HTTPS connections fail until it has a certificate.
+* The private key is stored in Redis unencrypted. See [Security](SECURITY.md).
 
 ## Request ids across services
 
@@ -93,7 +115,8 @@ every log line.
 ## Checklist
 
 - [ ] At least 2 instances behind a load balancer, spread across nodes or zones
-- [ ] `REDIS_URL` set if limits or quotas must hold for the whole cluster
+- [ ] `REDIS_URL` set if limits, quotas or token budgets must hold for the whole cluster
+- [ ] HTTPS from your load balancer, shared certificate files, or `ACME_CHALLENGE=dns-01` with `ACME_STORE=redis`
 - [ ] Liveness on `/healthz`, readiness on `/readyz`
 - [ ] `DRAIN_SECS` and `terminationGracePeriodSeconds` set as above
 - [ ] `HEALTH_CHECK_INTERVAL_SECS` and `HEALTH_CHECK_PATH` set for your backends

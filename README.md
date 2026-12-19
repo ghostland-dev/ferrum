@@ -47,15 +47,15 @@ Point it at your models and your `public/` folder and it is ready for production
 | **Cluster-wide limits** | With Redis, rate limits and quotas hold across every instance. If Redis goes away, you choose between local limits and refusing traffic. |
 | **Zero-downtime operations** | Keys, backend list and TLS certificate reload without restart; an invalid file is refused and the old one stays. `SIGTERM` drains traffic before closing. |
 | **Routing by model name** | One endpoint, several pools: send `llama3.1:70b` to your GPU servers and `text-embedding-*` to CPU servers, each with its own balancing and failover. |
-| **Token usage per key** | Prompt and completion tokens read from the backends' own answers (OpenAI, Ollama and Anthropic formats), counted per key, backend and route. |
-| **Native HTTPS, certificates included** | TLS 1.2 and 1.3 with HTTP/2 through rustls, post-quantum key exchange offered first. Bring your certificate, or let Ferrum get and renew one from Let's Encrypt. |
-| **Observability included** | Prometheus metrics with latency histograms, OpenTelemetry traces from the edge to the model server, JSON access logs with request and trace ids, a live dashboard. |
+| **Token usage and budgets per key** | Prompt and completion tokens read from the backends' own answers (OpenAI, Ollama and Anthropic formats), counted per key, backend and route. Give a key `tokens=2m/month` and it is refused with an OpenAI-style `429` once it has used them; with Redis, the budget holds across the cluster. |
+| **Native HTTPS, certificates included** | TLS 1.2 and 1.3 with HTTP/2 through rustls, post-quantum key exchange offered first. Bring your certificate, or let Ferrum get and renew one from Let's Encrypt, including wildcard certificates through DNS-01 (Cloudflare or your own script), shared by a whole cluster through Redis. |
+| **Observability included** | Prometheus metrics with latency histograms, OpenTelemetry traces and metrics over OTLP (HTTP or gRPC) from the edge to the model server, JSON access logs with request and trace ids, a live dashboard. |
 | **Zero-buffer streaming** | Responses are relayed as they arrive and tagged `x-accel-buffering: no`, so a proxy in front won't hold tokens back. |
 | **Secure by default** | No key means no access. Strict CSP, HSTS and frame protections on every response. Client credentials are never forwarded to backends. |
 
 ### How it compares
 
-Built-in features without third-party plugins, as of Ferrum 0.4. ✅ built in, ◐ possible with extra configuration,
+Built-in features without third-party plugins, as of Ferrum 0.5. ✅ built in, ◐ possible with extra configuration,
 modules, paid editions or plugins, ✗ not provided.
 
 | | **Ferrum** | nginx | Caddy | LiteLLM proxy | Ollama alone |
@@ -71,19 +71,21 @@ modules, paid editions or plugins, ✗ not provided.
 | Live reload of keys and backends | ✅ | ✅ | ✅ | ✅ | ✗ |
 | Routing by model name | ✅ | ◐ | ◐ | ✅ | ✗ |
 | Token usage per key | ✅ | ✗ | ✗ | ✅ | ✗ |
+| Token budgets per key | ✅ | ✗ | ✗ | ✅ | ✗ |
 | HTTPS with your certificate | ✅ | ✅ | ✅ | ◐ | ✗ |
 | Automatic certificates (ACME) | ✅ | ◐ | ✅ | ✗ | ✗ |
+| Wildcard certificates (DNS-01) | ✅ | ✗ | ◐ | ✗ | ✗ |
 | Prometheus metrics | ✅ | ◐ | ✅ | ◐ | ✗ |
 | OpenTelemetry traces | ✅ | ◐ | ✅ | ✅ | ✗ |
 | Built-in dashboard | ✅ | ✗ | ✗ | ✅ | ✗ |
-| Spend tracking and budgets | ✗ | ✗ | ✗ | ✅ | ✗ |
+| Spend tracking in money | ✗ | ✗ | ✗ | ✅ | ✗ |
 | Translation between provider APIs | ✗ | ✗ | ✗ | ✅ | ✗ |
 | Single binary, no runtime | ✅ | ✅ | ✅ | ✗ | ✅ |
 
-**When to pick something else:** for spend tracking in money, per-user budgets or one API over dozens of cloud
-providers, use LiteLLM. Ferrum counts tokens but doesn't price them or cut a key off at a budget. For certificates
-across a cluster or wildcard names, use cert-manager or your load balancer. Ferrum is a pass-through gateway for
-OpenAI-compatible backends, not a translation layer.
+**When to pick something else:** for spend tracking in money or one API over dozens of cloud providers, use
+LiteLLM. Ferrum counts and limits tokens but doesn't price them. For DNS-01 with a provider other than Cloudflare you
+write a small hook script; cert-manager supports many more providers out of the box. Ferrum is a pass-through gateway
+for OpenAI-compatible backends, not a translation layer.
 
 ## Use cases
 
@@ -182,7 +184,7 @@ Or with Docker:
 
 ```bash
 docker run -p 8080:8080 -e API_KEYS=$KEY -e UPSTREAM_URLS=http://host.docker.internal:11434 \
-  --add-host host.docker.internal:host-gateway ghcr.io/ghostland-dev/ferrum:0.4.0
+  --add-host host.docker.internal:host-gateway ghcr.io/ghostland-dev/ferrum:0.5.0
 ```
 
 Before deploying, `ferrum --check-config` validates your settings and warns about risky ones.
@@ -245,12 +247,11 @@ always listed in the [changelog](CHANGELOG.md).
 | ✅ Available | Docker image, static binaries, Kubernetes manifests, Helm chart, Prometheus alerts |
 | ✅ Available | Routing by model name to different backend pools, strict mode, live reload of routes |
 | ✅ Available | Token usage per key, backend and route, read from backend responses |
-| ✅ Available | OpenTelemetry traces from the edge to the model server (OTLP/HTTP, W3C trace context) |
-| ✅ Available | Automatic certificates (ACME, TLS-ALPN-01) for a single instance |
-| 🔨 Next up | Token budgets per key (refuse a key once it has used N tokens in a period) |
-| 🔨 Next up | Token counts shared across the cluster through Redis |
-| 🗓️ Planned | OTLP over gRPC, and OpenTelemetry metrics |
-| 🗓️ Planned | DNS-01 challenge for wildcard certificates and clusters |
+| ✅ Available | OpenTelemetry traces and metrics from the edge to the model server (OTLP over HTTP or gRPC, W3C trace context) |
+| ✅ Available | Automatic certificates (ACME): TLS-ALPN-01, and DNS-01 with Cloudflare or a hook, wildcards included |
+| ✅ Available | Token budgets per key (hour, day, week, month), token counts and certificates shared across the cluster through Redis |
+| 🔨 Next up | More built-in DNS providers for DNS-01 (Route 53, RFC 2136) |
+| 🗓️ Planned | Token budgets per model route, and a warning metric when a key nears its budget |
 
 Want to help with one of these? See [CONTRIBUTING.md](CONTRIBUTING.md).
 

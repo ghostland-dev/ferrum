@@ -26,7 +26,7 @@ cargo build --release && ./scripts/smoke.sh       # end-to-end tests against the
 ```
 
 `scripts/smoke.sh` runs Ferrum as a real process against two fake backends (`scripts/fake_backend.py`) and a fake
-OpenTelemetry collector (`scripts/fake_collector.py`), and checks about 75 behaviours, grouped by area:
+OpenTelemetry collector (`scripts/fake_collector.py`), and checks about 90 behaviours, grouped by area:
 
 | Area | What is checked |
 |---|---|
@@ -44,8 +44,9 @@ OpenTelemetry collector (`scripts/fake_collector.py`), and checks about 75 behav
 | Logs | JSON access log with key names, keys never logged |
 | Drain | `/readyz` 503 during the drain, traffic still served, process exits |
 | HTTPS | TLS, HTTP/2, proxy over HTTPS, `--healthcheck` over HTTPS |
+| Token budgets | headers, `429` with scope `tokens`, `tokens=none`, default budget, per-key refusals metric, `/_ferrum/usage` |
 | Model routes and tracing | prefix route, default pool, live routes reload, strict mode `404`, `traceparent` sent to backends, trace continued from a trusted proxy, spans exported over OTLP |
-| Cluster (with Redis) | two instances sharing one limit, fail-open when Redis stops, Redis errors counted |
+| Cluster (with Redis) | two instances sharing one limit, one token budget shared by two instances, cluster usage totals, fail-open when Redis stops, Redis errors counted |
 
 Set `BIN=path/to/ferrum` to test another binary and `REQUIRE_REDIS=1` to fail when Redis is missing (CI does).
 
@@ -56,8 +57,23 @@ cargo build --release && ./scripts/acme-test.sh
 ```
 
 It starts [Pebble](https://github.com/letsencrypt/pebble), the ACME test server from Let's Encrypt, with its DNS
-server, and checks that Ferrum gets a certificate through TLS-ALPN-01, serves it over HTTP/2, passes
-`--healthcheck`, and reloads it from the cache after a restart without asking again.
+server, and checks that Ferrum:
+
+* gets a certificate through TLS-ALPN-01, serves it over HTTP/2, passes `--healthcheck`, and reloads it from the cache
+  after a restart without asking again;
+* gets a wildcard certificate through DNS-01 with a hook, and removes the records afterwards;
+* gets a certificate through the Cloudflare API (a fake one, `scripts/fake_cloudflare.py`, that writes to Pebble's
+  DNS server) and reports a wrong token;
+* with Redis, lets two instances share one certificate: one order, the same certificate on both, a third instance
+  loading it without ordering again.
+
+OpenTelemetry export is tested against the real OpenTelemetry Collector, also with Docker:
+
+```bash
+cargo build --release && ./scripts/otel-test.sh
+```
+
+It checks traces and metrics over gRPC, metrics over HTTP, `OTEL_TRACES_EXPORTER=none`, and the final flush on shutdown.
 
 ## Continuous integration
 
@@ -67,6 +83,7 @@ server, and checks that Ferrum gets a certificate through TLS-ALPN-01, serves it
 2. `cargo clippy --all-targets -- -D warnings`
 3. `cargo test`
 4. `cargo build --release --locked` and `./scripts/smoke.sh` with Redis, then `./scripts/acme-test.sh` against Pebble
+   and `./scripts/otel-test.sh` against the OpenTelemetry Collector
 5. `cargo deny check` (licences, advisories, duplicate and unknown sources) using `deny.toml`
 6. Lint of the deployment files: `helm lint`, `kubectl kustomize`, `promtool check rules`
 7. Docker image build
@@ -80,15 +97,17 @@ Cargo, GitHub Actions and Docker.
 
 | File | Lines | What to read first |
 |---|---|---|
-| `src/main.rs` | ~700 | `main` (command line), `run` (start-up order), `acme_acceptor`, `spawn_reloader` and `reload`, `shutdown` |
-| `src/config.rs` | ~670 | `Config::from_lookup`: every variable, its default and its validation. Tests use a fake lookup instead of the real environment |
-| `src/app.rs` | ~1020 | `router` (middleware order), `track` (request id, server span, access log), `authenticate`, `auth_api`, `stats`, `prometheus` |
+| `src/main.rs` | ~740 | `main` (command line), `run` (start-up order), `acme_acceptor`, `spawn_reloader` and `reload`, `shutdown` |
+| `src/config.rs` | ~950 | `Config::from_lookup`: every variable, its default and its validation. Tests use a fake lookup instead of the real environment |
+| `src/app.rs` | ~1160 | `router` (middleware order), `track` (request id, server span, access log), `authenticate`, `auth_api`, `stats`, `prometheus` |
 | `src/proxy.rs` | ~370 | `proxy` (model route, cache, failover loop, upstream span) and `Tracked` (stream wrapper doing the accounting on drop) |
 | `src/backends.rs` | ~550 | `Pool::select` (model routes), `Pool::order_in` (balancing), `mark_down` / `mark_up`, `spawn_health_checks`, `parse_routes` |
 | `src/usage.rs` | ~180 | `parse`: finds token counts in the tail of a response without decoding it all |
-| `src/telemetry.rs` | ~170 | `init` (log and trace layers), trace context extraction and injection |
-| `src/keys.rs` | ~330 | `parse_file`, `KeyStore::verify` (constant time), `Registry` (stats kept across reloads) |
-| `src/limits.rs` | ~180 | `Limits::check_ip` and `check_key`: local buckets or Redis, fail-open or fail-closed |
+| `src/telemetry.rs` | ~490 | `init` (log and trace layers, HTTP or gRPC exporter), `init_metrics` (OTLP metrics), trace context extraction and injection |
+| `src/keys.rs` | ~370 | `parse_file`, `KeyStore::verify` (constant time), `Registry` (stats kept across reloads) |
+| `src/limits.rs` | ~370 | `Limits::check_ip` and `check_key`: local buckets or Redis, fail-open or fail-closed; `budget`, `record_tokens` and `cluster_usage` for token budgets |
+| `src/budget.rs` | ~260 | `Budget::parse` (`2m/month`), `Period::window` (UTC windows, calendar months), `LocalUsage` |
+| `src/certs.rs` | ~630 | DNS-01: `Manager::step` (load, renew, lock), `issue` (order, TXT records, finalize), the Cloudflare and hook providers, `Resolver` |
 | `src/cache.rs` | ~130 | `Cache::key` (scope, method, path, body hash), expiry and eviction |
 | `src/metrics.rs` | ~220 | `Histogram` (lock-free buckets) and the Prometheus text helpers |
 
@@ -98,7 +117,7 @@ Other folders:
 |---|---|
 | `assets/` | Dashboard HTML and JS, logos, embedded in the binary with `include_str!` |
 | `public/` | Default home page served from `PUBLIC_DIR` |
-| `scripts/` | End-to-end tests, ACME test, fake backend and fake collector |
+| `scripts/` | End-to-end tests, ACME and OpenTelemetry tests, fake backend, fake collector and fake Cloudflare API |
 | `deploy/` | systemd unit, Caddyfile, Kubernetes manifests, Helm chart, Prometheus alerts |
 | `docs/` | This documentation, also rendered on the website |
 | `site/` | The documentation website: plain HTML, CSS and JS, no build step |
