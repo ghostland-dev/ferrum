@@ -23,7 +23,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging", "prefer-post-quantum"] }
 arc-swap = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 bytes = "1"
