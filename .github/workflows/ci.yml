@@ -30,6 +30,8 @@ jobs:
       - run: ./scripts/smoke.sh
         env:
           REQUIRE_REDIS: "1"
+      - name: Automatic certificates against Pebble
+        run: ./scripts/acme-test.sh
 
   msrv:
     runs-on: ubuntu-latest

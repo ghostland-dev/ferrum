@@ -133,6 +133,17 @@ sleep 1.1
 RES=$(seq 120 | xargs -P 30 -I{} curl -s -o /dev/null -w "%{http_code}\n" --max-time 5 -H "Authorization: Bearer $USER_KEY" $URL/v1/x | sort | uniq -c)
 check "burst of 120 requests → some 429" 'echo "$RES" | grep -q 429'
 
+echo "Token usage"
+mval() { curl -s -H "Authorization: Bearer $ADMIN_KEY" $URL/metrics | awk -v k="$1" '$1==k {print $2}'; }
+P0=$(mval 'ferrum_key_prompt_tokens_total{key="bob"}'); C0=$(mval 'ferrum_key_completion_tokens_total{key="bob"}')
+post $BOB_KEY > /dev/null; sleep 0.3
+P1=$(mval 'ferrum_key_prompt_tokens_total{key="bob"}'); C1=$(mval 'ferrum_key_completion_tokens_total{key="bob"}')
+check "stream usage counted for the key (+11 prompt, +3 completion)" '[ $((P1-P0)) -eq 11 ] && [ $((C1-C0)) -eq 3 ]'
+curl -s -H "Authorization: Bearer $BOB_KEY" -X POST $URL/v1/json -d '{"q":"usage"}' > /dev/null; sleep 0.3
+check "JSON usage counted (+7 prompt, +5 completion)" '[ $(( $(mval '"'"'ferrum_key_prompt_tokens_total{key="bob"}'"'"') - P1 )) -eq 7 ] && [ $(( $(mval '"'"'ferrum_key_completion_tokens_total{key="bob"}'"'"') - C1 )) -eq 5 ]'
+check "tokens per backend and per route" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $URL/metrics | grep -q "^ferrum_backend_prompt_tokens_total{backend=\"http://127.0.0.1:1910[12]\"} [1-9]" && curl -s -H "Authorization: Bearer $ADMIN_KEY" $URL/metrics | grep -q "^ferrum_route_completion_tokens_total{route=\"default\"} [1-9]"'
+check "stats report tokens per key" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $URL/_ferrum/stats | grep -q "\"name\":\"bob\",\"requests\":[0-9]*,\"rate_limited\":0,\"prompt_tokens\":[1-9]"'
+
 echo "Logs"
 check "access log is JSON with request id and key name" 'grep "\"request_id\"" "$TMP/main.log" | grep -q "\"key\":\"bob\""'
 check "keys never appear in logs" '! grep -q -e "$USER_KEY" -e "$ALICE_KEY" -e "$BOB_KEY" "$TMP/main.log"'
@@ -162,6 +173,37 @@ wait_up http://127.0.0.1:18083
 check "served by the listed backend (A)" 'curl -s -H "Authorization: Bearer $USER_KEY" -X POST http://127.0.0.1:18083/v1/chat -d {} | grep -q "data: A"'
 echo "http://127.0.0.1:19102" > "$TMP/upstreams"; sleep 2.2
 check "after editing the file, served by B" 'curl -s -H "Authorization: Bearer $USER_KEY" -X POST http://127.0.0.1:18083/v1/chat -d {} | grep -q "data: B"'
+
+echo "Routing by model name and OpenTelemetry"
+python3 scripts/fake_collector.py 19400 "$TMP/otlp" & PIDS+=($!)
+echo "big* http://127.0.0.1:19102" > "$TMP/routes"
+env -i PATH="$PATH" BIND=127.0.0.1:18084 API_KEYS=$USER_KEY UPSTREAM_URLS=http://127.0.0.1:19101 \
+  MODEL_ROUTES_FILE="$TMP/routes" RELOAD_INTERVAL_SECS=1 TRUST_PROXY=true LOG_FORMAT=json \
+  OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:19400 OTEL_BSP_SCHEDULE_DELAY=200 OTEL_SERVICE_NAME=ferrum-smoke \
+  "$BIN" > "$TMP/route.log" 2>&1 & PIDS+=($!)
+R=http://127.0.0.1:18084
+wait_up $R
+model() { curl -s -H "Authorization: Bearer $USER_KEY" -X POST $R/v1/chat -d "{\"model\":\"$1\",\"messages\":[]}"; }
+check "model big-7b goes to the big* route (B)" 'model big-7b | grep -q "data: B"'
+check "other models use UPSTREAM_URLS (A)" 'model small-1b | grep -q "data: A"'
+check "requests without a model use UPSTREAM_URLS (A)" 'curl -s -H "Authorization: Bearer $USER_KEY" -X POST $R/v1/chat -d "{}" | grep -q "data: A"'
+check "requests counted per route" 'curl -s -H "Authorization: Bearer $USER_KEY" $R/metrics | grep -q "^ferrum_route_requests_total{route=\"big\*\"} 1"'
+check "model name in the access log" 'grep -q "\"model\":\"big-7b\"" "$TMP/route.log"'
+echo "big* http://127.0.0.1:19101" > "$TMP/routes"; sleep 2.2
+check "routes file reloaded live: big-7b now goes to A" 'model big-7b | grep -q "data: A"'
+T=4bf92f3577b34da6a3ce929d0e0e4736
+ECHO=$(curl -s -H "Authorization: Bearer $USER_KEY" -H "traceparent: 00-$T-00f067aa0ba902b7-01" $R/v1/echo)
+check "trace continued from a trusted proxy and sent to the backend" 'echo "$ECHO" | grep -q "\"traceparent\": \"00-$T-" && ! echo "$ECHO" | grep -q "00f067aa0ba902b7"'
+check "backend gets a new trace when none comes in" 'curl -s -H "Authorization: Bearer $USER_KEY" $R/v1/echo | grep -q "\"traceparent\": \"00-[0-9a-f]\{32\}-[0-9a-f]\{16\}-01\""'
+check "trace id in the access log" 'grep -q "\"trace_id\":\"$T\"" "$TMP/route.log"'
+sleep 1.5
+check "spans exported to the collector over OTLP" '[ -s "$TMP/otlp" ] && grep -q "$T" "$TMP/otlp"'
+check "service name exported" 'grep -q "$(python3 -c "print(b'ferrum-smoke'.hex())")" "$TMP/otlp"'
+env -i PATH="$PATH" BIND=127.0.0.1:18085 API_KEYS=$USER_KEY UPSTREAM_URLS=http://127.0.0.1:19101 \
+  MODEL_ROUTES="big* http://127.0.0.1:19102" MODEL_ROUTES_STRICT=true "$BIN" > "$TMP/strict.log" 2>&1 & PIDS+=($!)
+wait_up http://127.0.0.1:18085
+check "strict routes: unknown model → 404 model_not_found" '[ "$(code -H "Authorization: Bearer $USER_KEY" -X POST http://127.0.0.1:18085/v1/chat -d "{\"model\":\"gpt-x\"}")" = 404 ] && curl -s -H "Authorization: Bearer $USER_KEY" -X POST http://127.0.0.1:18085/v1/chat -d "{\"model\":\"gpt-x\"}" | grep -q model_not_found'
+check "strict routes: known model still served" 'curl -s -H "Authorization: Bearer $USER_KEY" -X POST http://127.0.0.1:18085/v1/chat -d "{\"model\":\"big-1\"}" | grep -q "data: B"'
 
 if command -v redis-server >/dev/null; then
   echo "Cluster: limits shared through Redis"
