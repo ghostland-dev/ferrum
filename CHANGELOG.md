@@ -8,9 +8,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Added
 - Interactive documentation site published on GitHub Pages (configuration generator, failover simulator, endpoint explorer).
 - Contribution guide, security policy, issue and pull request templates.
+- Technical documentation: HTTP API reference, observability guide, troubleshooting guide and development guide.
+- Documentation viewer with search on the website, rendered from `docs/`.
+- `rust-version = "1.88"` declared in `Cargo.toml`.
 
 ### Changed
 - Documentation, logs, dashboard and test output are now in English.
+
+### Fixed
+- The configuration guide now states that the 300 s `/v1/*` timeout applies until response headers, not to the whole stream.
 
 ## [0.2.0] - 2026-12-12
 
