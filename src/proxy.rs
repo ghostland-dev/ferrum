@@ -23,7 +23,7 @@ use crate::{
     app::{AppState, Caller, LogBackend, LogCache, LogModel, RequestId},
     backends::{Backend, GroupStats},
     cache::{Cache, CacheKey},
-    keys::KeyStats,
+    keys::KeyEntry,
     telemetry,
     usage::Tail,
 };
@@ -36,7 +36,7 @@ struct Tracked {
     state: AppState,
     backend: Arc<Backend>,
     group: Arc<GroupStats>,
-    key: Option<Arc<KeyStats>>,
+    key: Option<KeyEntry>,
     start: Instant,
     tee: Option<(CacheKey, Option<String>, Vec<u8>)>,
     tail: Option<Tail>,
@@ -96,8 +96,9 @@ impl Drop for Tracked {
             self.backend.tokens.add(u.prompt, u.completion);
             self.group.tokens.add(u.prompt, u.completion);
             if let Some(k) = &self.key {
-                k.prompt_tokens.fetch_add(u.prompt, Relaxed);
-                k.completion_tokens.fetch_add(u.completion, Relaxed);
+                k.stats.prompt_tokens.fetch_add(u.prompt, Relaxed);
+                k.stats.completion_tokens.fetch_add(u.completion, Relaxed);
+                self.state.limits.record_tokens(k, u.prompt, u.completion);
             }
             self.span.record("gen_ai.usage.input_tokens", u.prompt);
             self.span.record("gen_ai.usage.output_tokens", u.completion);
@@ -311,7 +312,7 @@ pub async fn proxy(State(s): State<AppState>, req: Request) -> Response {
                     state: s.clone(),
                     backend: b.clone(),
                     group: group.stats.clone(),
-                    key: caller.as_ref().map(|c| c.stats.clone()),
+                    key: caller.clone(),
                     start: t0,
                     tee,
                     tail: (200..300).contains(&code).then(Tail::default),

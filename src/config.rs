@@ -5,7 +5,10 @@
 
 use std::{fmt::Write as _, net::SocketAddr, path::PathBuf, str::FromStr, time::Duration};
 
-use crate::backends::{parse_routes, RouteDef};
+use crate::{
+    backends::{parse_routes, RouteDef},
+    budget::Budget,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LbStrategy {
@@ -47,6 +50,7 @@ pub struct Config {
     pub api_keys_file: Option<PathBuf>,
     pub allow_anonymous: bool,
     pub key_rpm: u32,
+    pub key_budget: Option<Budget>,
     pub rate_limit_rps: u32,
     pub trust_proxy: bool,
     pub cors_origins: Vec<String>,
@@ -77,9 +81,19 @@ pub struct Config {
     pub acme_cache: PathBuf,
     pub acme_directory: String,
     pub acme_ca_file: Option<PathBuf>,
+    pub acme_challenge: Challenge,
+    pub acme_dns: Option<DnsProvider>,
+    pub acme_dns_wait: Duration,
+    pub acme_store: AcmeStore,
 
     // OpenTelemetry
+    /// Traces are exported when this is set.
     pub otel_endpoint: Option<String>,
+    pub otel_protocol: Protocol,
+    /// Metrics are exported when `OTEL_METRICS_EXPORTER=otlp`.
+    pub otel_metrics: bool,
+    pub otel_metrics_endpoint: Option<String>,
+    pub otel_metrics_protocol: Protocol,
     pub otel_service_name: String,
     pub otel_sample_ratio: f64,
 
@@ -90,6 +104,43 @@ pub struct Config {
     pub shutdown_timeout: Duration,
     pub reload_interval: Duration,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Challenge {
+    TlsAlpn01,
+    Dns01,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DnsProvider {
+    /// Cloudflare API with a token that can edit DNS records of the zone.
+    Cloudflare { token: String, api: String },
+    /// A program called as `HOOK set|unset NAME VALUE`.
+    Exec(PathBuf),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcmeStore {
+    Dir,
+    Redis,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    HttpProtobuf,
+    Grpc,
+}
+
+impl Protocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Protocol::HttpProtobuf => "http/protobuf",
+            Protocol::Grpc => "grpc",
+        }
+    }
+}
+
+pub const CLOUDFLARE_API: &str = "https://api.cloudflare.com/client/v4";
 
 pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 pub const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
@@ -274,7 +325,27 @@ impl Config {
         };
 
         let acme_domains = list(&e, &["ACME_DOMAINS"]);
+        let acme_challenge = match e.str("ACME_CHALLENGE", "tls-alpn-01").as_str() {
+            "tls-alpn-01" => Challenge::TlsAlpn01,
+            "dns-01" => Challenge::Dns01,
+            other => {
+                e.errors.push(format!(
+                    "ACME_CHALLENGE: expected tls-alpn-01 or dns-01, got {other:?}"
+                ));
+                Challenge::TlsAlpn01
+            }
+        };
         for d in &acme_domains {
+            let (wild, d) = match d.strip_prefix("*.") {
+                Some(rest) => (true, rest),
+                None => (false, d.as_str()),
+            };
+            if wild && acme_challenge != Challenge::Dns01 {
+                e.errors.push(format!(
+                    "ACME_DOMAINS: the wildcard *.{d} needs ACME_CHALLENGE=dns-01"
+                ));
+                continue;
+            }
             let ok = d.len() <= 253
                 && d.contains('.')
                 && d.split('.').all(|l| {
@@ -285,9 +356,8 @@ impl Config {
                         && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 });
             if !ok {
-                e.errors.push(format!(
-                    "ACME_DOMAINS: {d:?} is not a valid domain name (wildcards need a DNS challenge and are not supported)"
-                ));
+                e.errors
+                    .push(format!("ACME_DOMAINS: {d:?} is not a valid domain name"));
             }
         }
         if !acme_domains.is_empty() && tls_cert.is_some() {
@@ -305,6 +375,69 @@ impl Config {
                 LETS_ENCRYPT.to_string()
             }
         };
+        let acme_dns = match (acme_challenge, e.raw("ACME_DNS_PROVIDER").as_deref()) {
+            (Challenge::TlsAlpn01, None) => None,
+            (Challenge::TlsAlpn01, Some(_)) => {
+                e.errors
+                    .push("ACME_DNS_PROVIDER needs ACME_CHALLENGE=dns-01".into());
+                None
+            }
+            (Challenge::Dns01, Some("cloudflare")) => match e.raw("CLOUDFLARE_API_TOKEN") {
+                Some(token) => Some(DnsProvider::Cloudflare {
+                    token,
+                    api: e
+                        .str("CLOUDFLARE_API_URL", CLOUDFLARE_API)
+                        .trim_end_matches('/')
+                        .to_string(),
+                }),
+                None => {
+                    e.errors
+                        .push("ACME_DNS_PROVIDER=cloudflare needs CLOUDFLARE_API_TOKEN".into());
+                    None
+                }
+            },
+            (Challenge::Dns01, Some("exec")) => match e.path("ACME_DNS_HOOK") {
+                Some(p) => Some(DnsProvider::Exec(p)),
+                None => {
+                    e.errors.push(
+                        "ACME_DNS_PROVIDER=exec needs ACME_DNS_HOOK, the program that sets the TXT records".into(),
+                    );
+                    None
+                }
+            },
+            (Challenge::Dns01, Some(other)) => {
+                e.errors.push(format!(
+                    "ACME_DNS_PROVIDER: expected cloudflare or exec, got {other:?}"
+                ));
+                None
+            }
+            (Challenge::Dns01, None) => {
+                if !acme_domains.is_empty() {
+                    e.errors.push(
+                        "ACME_CHALLENGE=dns-01 needs ACME_DNS_PROVIDER (cloudflare or exec)".into(),
+                    );
+                }
+                None
+            }
+        };
+        let acme_store = match e.str("ACME_STORE", "dir").as_str() {
+            "dir" => AcmeStore::Dir,
+            "redis" => AcmeStore::Redis,
+            other => {
+                e.errors
+                    .push(format!("ACME_STORE: expected dir or redis, got {other:?}"));
+                AcmeStore::Dir
+            }
+        };
+        if acme_store == AcmeStore::Redis {
+            if acme_challenge != Challenge::Dns01 {
+                e.errors
+                    .push("ACME_STORE=redis needs ACME_CHALLENGE=dns-01".into());
+            }
+            if e.raw("REDIS_URL").is_none() {
+                e.errors.push("ACME_STORE=redis needs REDIS_URL".into());
+            }
+        }
         let acme_contact = list(&e, &["ACME_CONTACT"])
             .into_iter()
             .map(|c| {
@@ -316,7 +449,43 @@ impl Config {
             })
             .collect();
 
-        let otel_endpoint = if e.bool("OTEL_SDK_DISABLED", false) {
+        let otel_off = e.bool("OTEL_SDK_DISABLED", false);
+        let protocol = |e: &mut Env, signal: &str| {
+            let key = format!("OTEL_EXPORTER_OTLP_{signal}_PROTOCOL");
+            match e.first(&[&key, "OTEL_EXPORTER_OTLP_PROTOCOL"]).as_deref() {
+                None | Some("http/protobuf") => Protocol::HttpProtobuf,
+                Some("grpc") => Protocol::Grpc,
+                Some(other) => {
+                    e.errors.push(format!(
+                        "{key}: expected http/protobuf or grpc, got {other:?} (http/json is not supported)"
+                    ));
+                    Protocol::HttpProtobuf
+                }
+            }
+        };
+        let otel_protocol = protocol(&mut e, "TRACES");
+        let otel_metrics_protocol = protocol(&mut e, "METRICS");
+        let traces_on = match e.str("OTEL_TRACES_EXPORTER", "otlp").as_str() {
+            "otlp" => true,
+            "none" => false,
+            other => {
+                e.errors.push(format!(
+                    "OTEL_TRACES_EXPORTER: expected otlp or none, got {other:?}"
+                ));
+                false
+            }
+        };
+        let otel_metrics = match e.str("OTEL_METRICS_EXPORTER", "none").as_str() {
+            "otlp" => !otel_off,
+            "none" | "prometheus" => false,
+            other => {
+                e.errors.push(format!(
+                    "OTEL_METRICS_EXPORTER: expected otlp or none, got {other:?}"
+                ));
+                false
+            }
+        };
+        let otel_endpoint = if otel_off || !traces_on {
             None
         } else {
             e.first(&[
@@ -324,11 +493,16 @@ impl Config {
                 "OTEL_EXPORTER_OTLP_ENDPOINT",
             ])
         };
-        if let Some(u) = &otel_endpoint {
+        let otel_metrics_endpoint = e.first(&[
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+        ]);
+        for u in otel_endpoint.iter().chain(otel_metrics_endpoint.iter()) {
             if !(u.starts_with("http://") || u.starts_with("https://")) {
                 e.errors.push(format!(
                     "OTEL_EXPORTER_OTLP_ENDPOINT: {u:?} must start with http:// or https://"
                 ));
+                break;
             }
         }
         let otel_sample_ratio = e.parse("OTEL_TRACES_SAMPLER_ARG", 1.0f64);
@@ -366,6 +540,13 @@ impl Config {
             api_keys_file: e.path("API_KEYS_FILE"),
             allow_anonymous: e.bool("ALLOW_ANONYMOUS", false),
             key_rpm: e.parse("KEY_RATE_LIMIT_RPM", 0u32),
+            key_budget: match e.raw("KEY_TOKEN_BUDGET") {
+                None => None,
+                Some(v) if v == "none" || v == "0" => None,
+                Some(v) => Budget::parse(&v)
+                    .map_err(|err| e.errors.push(format!("KEY_TOKEN_BUDGET: {err}")))
+                    .ok(),
+            },
             rate_limit_rps,
             trust_proxy: e.bool("TRUST_PROXY", false),
             cors_origins,
@@ -388,7 +569,15 @@ impl Config {
                 .unwrap_or_else(|| PathBuf::from("acme-cache")),
             acme_directory,
             acme_ca_file: e.path("ACME_CA_FILE"),
+            acme_challenge,
+            acme_dns,
+            acme_dns_wait: e.secs("ACME_DNS_WAIT_SECS", 20),
+            acme_store,
             otel_endpoint,
+            otel_protocol,
+            otel_metrics,
+            otel_metrics_endpoint,
+            otel_metrics_protocol,
             otel_service_name: e.str("OTEL_SERVICE_NAME", "ferrum"),
             otel_sample_ratio,
             log_format,
@@ -505,6 +694,23 @@ impl Config {
         );
         let _ = writeln!(
             s,
+            "token budget      {}",
+            match self.key_budget {
+                Some(b) => format!(
+                    "{} tokens per {} per key by default{}",
+                    b.tokens,
+                    b.period.as_str(),
+                    if self.redis_url.is_some() {
+                        ", counted across the cluster in Redis"
+                    } else {
+                        ", counted by each instance"
+                    }
+                ),
+                None => "none by default (tokens= in the keys file sets one per key)".into(),
+            }
+        );
+        let _ = writeln!(
+            s,
             "shared limits     {}",
             if self.redis_url.is_some() {
                 format!(
@@ -537,12 +743,22 @@ impl Config {
         );
         let _ = writeln!(s, "trust proxy       {}", on(self.trust_proxy));
         if self.acme() {
+            let challenge = match (&self.acme_challenge, &self.acme_dns) {
+                (Challenge::Dns01, Some(DnsProvider::Cloudflare { .. })) => {
+                    "DNS-01 through Cloudflare"
+                }
+                (Challenge::Dns01, Some(DnsProvider::Exec(_))) => "DNS-01 through ACME_DNS_HOOK",
+                _ => "TLS-ALPN-01 on port 443",
+            };
             let _ = writeln!(
                 s,
-                "certificates      automatic for {} from {}, cached in {}",
+                "certificates      automatic for {} from {}, {challenge}, stored in {}",
                 self.acme_domains.join(", "),
                 self.acme_directory,
-                self.acme_cache.display()
+                match self.acme_store {
+                    AcmeStore::Redis => "Redis, shared by the cluster".to_string(),
+                    AcmeStore::Dir => self.acme_cache.display().to_string(),
+                }
             );
         }
         let _ = writeln!(
@@ -550,11 +766,31 @@ impl Config {
             "tracing           {}",
             match &self.otel_endpoint {
                 Some(u) => format!(
-                    "OpenTelemetry to {u} as {:?}, {}% of traces sampled",
+                    "OpenTelemetry to {u} over {} as {:?}, {}% of traces sampled",
+                    self.otel_protocol.as_str(),
                     self.otel_service_name,
                     self.otel_sample_ratio * 100.0
                 ),
                 None => "off".into(),
+            }
+        );
+        let _ = writeln!(
+            s,
+            "OTLP metrics      {}",
+            if self.otel_metrics {
+                format!(
+                    "to {} over {}",
+                    self.otel_metrics_endpoint.as_deref().unwrap_or(
+                        if self.otel_metrics_protocol == Protocol::Grpc {
+                            "http://localhost:4317 (default)"
+                        } else {
+                            "http://localhost:4318 (default)"
+                        }
+                    ),
+                    self.otel_metrics_protocol.as_str()
+                )
+            } else {
+                "off".into()
             }
         );
         let _ = writeln!(
@@ -658,6 +894,52 @@ mod tests {
         assert!(cfg(&[
             ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4318"),
             ("OTEL_SDK_DISABLED", "true")
+        ])
+        .unwrap()
+        .otel_endpoint
+        .is_none());
+    }
+
+    #[test]
+    fn budgets_dns01_and_otlp_protocols() {
+        let c = cfg(&[
+            ("KEY_TOKEN_BUDGET", "2m/month"),
+            ("ACME_DOMAINS", "*.example.com,example.com"),
+            ("ACME_CHALLENGE", "dns-01"),
+            ("ACME_DNS_PROVIDER", "cloudflare"),
+            ("CLOUDFLARE_API_TOKEN", "t"),
+            ("ACME_STORE", "redis"),
+            ("REDIS_URL", "redis://r:6379"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4317"),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+            ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/protobuf"),
+            ("OTEL_METRICS_EXPORTER", "otlp"),
+        ])
+        .unwrap();
+        assert_eq!(c.key_budget.unwrap().tokens, 2_000_000);
+        assert_eq!(c.acme_challenge, Challenge::Dns01);
+        assert!(matches!(c.acme_dns, Some(DnsProvider::Cloudflare { .. })));
+        assert_eq!(c.otel_protocol, Protocol::Grpc);
+        assert_eq!(c.otel_metrics_protocol, Protocol::HttpProtobuf);
+        assert!(c.otel_metrics);
+        let errs = cfg(&[
+            ("KEY_TOKEN_BUDGET", "5/year"),
+            ("ACME_DOMAINS", "*.example.com"),
+            ("ACME_STORE", "redis"),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
+        ])
+        .unwrap_err();
+        // budget, wildcard without dns-01, store without dns-01, store without Redis, protocol x2
+        assert_eq!(errs.len(), 6, "{errs:?}");
+        let errs = cfg(&[
+            ("ACME_DOMAINS", "a.example.com"),
+            ("ACME_CHALLENGE", "dns-01"),
+        ])
+        .unwrap_err();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(cfg(&[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4318"),
+            ("OTEL_TRACES_EXPORTER", "none")
         ])
         .unwrap()
         .otel_endpoint

@@ -34,7 +34,7 @@ use crate::{
     cache::Cache,
     config::Config,
     keys::{KeyEntry, KeyStore, Registry, Role},
-    limits::{Decision, Limits},
+    limits::{BudgetState, Decision, Limits},
     metrics::{self, json_escape, label, Metrics},
     proxy, telemetry,
 };
@@ -207,14 +207,8 @@ async fn track(State(s): State<AppState>, mut req: Request, next: Next) -> Respo
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
+    let route = route_of(&path);
     let span = if s.cfg.otel_endpoint.is_some() && path != "/healthz" && path != "/readyz" {
-        let route = if path.starts_with("/v1/") {
-            "/v1/*"
-        } else if path.starts_with("/_ferrum") || path == "/metrics" {
-            path.as_str()
-        } else {
-            "static"
-        };
         let span = info_span!(
             target: telemetry::TARGET,
             "request",
@@ -251,6 +245,12 @@ async fn track(State(s): State<AppState>, mut req: Request, next: Next) -> Respo
     m.in_flight.fetch_sub(1, Relaxed);
     let elapsed = start.elapsed();
     m.request_duration.observe(elapsed);
+    telemetry::record_request(
+        method.as_str(),
+        route,
+        res.status().as_u16(),
+        elapsed.as_secs_f64(),
+    );
     if let Ok(v) = HeaderValue::from_str(&id) {
         res.headers_mut()
             .insert(HeaderName::from_static("x-request-id"), v);
@@ -367,6 +367,37 @@ async fn auth_api(State(s): State<AppState>, mut req: Request, next: Next) -> Re
             }
         }
     }
+    let budget = match &caller {
+        None => None,
+        Some(k) => match s.limits.budget(k).await {
+            Err(()) => return plain(StatusCode::SERVICE_UNAVAILABLE, "rate limiter unavailable"),
+            Ok(b) => b,
+        },
+    };
+    if let (Some(k), Some(b)) = (&caller, &budget) {
+        if b.exceeded() {
+            k.stats.budget_exceeded.fetch_add(1, Relaxed);
+            s.metrics.rate_limited.inc();
+            let mut r = (
+                StatusCode::TOO_MANY_REQUESTS,
+                [
+                    (header::CONTENT_TYPE, "application/json".to_string()),
+                    (header::RETRY_AFTER, b.window.seconds_left(crate::budget::now()).to_string()),
+                    (HeaderName::from_static("x-ratelimit-scope"), "tokens".into()),
+                ],
+                format!(
+                    r#"{{"error":{{"message":"token budget of this API key used up: {} tokens used, {} allowed per {}","type":"tokens","code":"token_budget_exceeded"}}}}"#,
+                    b.used,
+                    b.limit,
+                    b.window.period.as_str()
+                ),
+            )
+                .into_response();
+            budget_headers(r.headers_mut(), b);
+            r.extensions_mut().insert(LogKey(k.name.clone()));
+            return r;
+        }
+    }
     let ip = req
         .extensions()
         .get::<ClientIp>()
@@ -395,10 +426,41 @@ async fn auth_api(State(s): State<AppState>, mut req: Request, next: Next) -> Re
         req.extensions_mut().insert(Caller(k));
     }
     let mut res = next.run(req).await;
+    if let Some(b) = &budget {
+        budget_headers(res.headers_mut(), b);
+    }
     if let Some(n) = name {
         res.extensions_mut().insert(LogKey(n));
     }
     res
+}
+
+/// A fixed set of route names, so spans and metrics never get one label per URL.
+fn route_of(path: &str) -> &'static str {
+    match path {
+        "/healthz" => "/healthz",
+        "/readyz" => "/readyz",
+        "/metrics" => "/metrics",
+        "/_ferrum/stats" => "/_ferrum/stats",
+        "/_ferrum/usage" => "/_ferrum/usage",
+        p if p.starts_with("/v1/") => "/v1/*",
+        p if p.starts_with("/_ferrum") => "/_ferrum",
+        _ => "static",
+    }
+}
+
+/// The same header names as OpenAI, so existing clients can read them.
+fn budget_headers(h: &mut HeaderMap, b: &BudgetState) {
+    let reset = b.window.seconds_left(crate::budget::now());
+    for (k, v) in [
+        ("x-ratelimit-limit-tokens", b.limit.to_string()),
+        ("x-ratelimit-remaining-tokens", b.remaining().to_string()),
+        ("x-ratelimit-reset-tokens", format!("{reset}s")),
+    ] {
+        if let Ok(v) = HeaderValue::from_str(&v) {
+            h.insert(HeaderName::from_static(k), v);
+        }
+    }
 }
 
 async fn security_headers(State(s): State<AppState>, req: Request, next: Next) -> Response {
@@ -473,10 +535,11 @@ async fn stats(State(s): State<AppState>) -> Response {
         .iter()
         .map(|(n, st)| {
             format!(
-                r#"{{"name":"{}","requests":{},"rate_limited":{},"prompt_tokens":{},"completion_tokens":{}}}"#,
+                r#"{{"name":"{}","requests":{},"rate_limited":{},"budget_exceeded":{},"prompt_tokens":{},"completion_tokens":{}}}"#,
                 json_escape(n),
                 st.requests.load(Relaxed),
                 st.rate_limited.load(Relaxed),
+                st.budget_exceeded.load(Relaxed),
                 st.prompt_tokens.load(Relaxed),
                 st.completion_tokens.load(Relaxed)
             )
@@ -536,6 +599,70 @@ async fn stats(State(s): State<AppState>) -> Response {
             (header::CACHE_CONTROL, "no-store"),
         ],
         body,
+    )
+        .into_response()
+}
+
+/// Token usage and budgets of every user key. With Redis the numbers cover the whole
+/// cluster; otherwise they are this instance's.
+async fn usage(State(s): State<AppState>) -> Response {
+    let keys: Vec<KeyEntry> = s
+        .keys
+        .load()
+        .entries
+        .iter()
+        .filter(|k| k.role == Role::User)
+        .cloned()
+        .collect();
+    let cluster = s.limits.cluster_usage(&keys).await;
+    let now = crate::budget::now();
+    let rows: Vec<String> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let window = k.budget.map(|b| b.period.window(now));
+            let (prompt, completion, used) = match &cluster {
+                Some(c) => (c[i].prompt, c[i].completion, c[i].window_used),
+                None => (
+                    k.stats.prompt_tokens.load(Relaxed),
+                    k.stats.completion_tokens.load(Relaxed),
+                    window.map(|w| k.stats.budget_used.get(&w)),
+                ),
+            };
+            let budget = match (k.budget, window, used) {
+                (Some(b), Some(w), Some(used)) => format!(
+                    r#"{{"tokens":{},"period":"{}","used":{},"remaining":{},"resets_at":{}}}"#,
+                    b.tokens,
+                    b.period.as_str(),
+                    used,
+                    b.tokens.saturating_sub(used),
+                    w.end
+                ),
+                _ => "null".into(),
+            };
+            format!(
+                r#"{{"name":"{}","prompt_tokens":{},"completion_tokens":{},"budget":{}}}"#,
+                json_escape(&k.name),
+                prompt,
+                completion,
+                budget
+            )
+        })
+        .collect();
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        format!(
+            r#"{{"scope":"{}","keys":[{}]}}"#,
+            if cluster.is_some() {
+                "cluster"
+            } else {
+                "instance"
+            },
+            rows.join(",")
+        ),
     )
         .into_response()
 }
@@ -851,6 +978,20 @@ async fn prometheus(State(s): State<AppState>) -> Response {
             st.rate_limited.load(Relaxed)
         );
     }
+    metrics::header(
+        &mut o,
+        "ferrum_key_token_budget_exceeded_total",
+        "Requests rejected because the key's token budget was used up",
+        "counter",
+    );
+    for (n, st) in &keys {
+        let _ = writeln!(
+            o,
+            "ferrum_key_token_budget_exceeded_total{{key=\"{}\"}} {}",
+            label(n),
+            st.budget_exceeded.load(Relaxed)
+        );
+    }
     (
         [(
             header::CONTENT_TYPE,
@@ -906,6 +1047,7 @@ pub fn router(state: AppState) -> Router {
     let admin = Router::new()
         .route("/metrics", get(prometheus))
         .route("/_ferrum/stats", get(stats))
+        .route("/_ferrum/usage", get(usage))
         .layer(middleware::from_fn_with_state(state.clone(), auth_admin));
 
     let mut api = Router::new()

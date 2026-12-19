@@ -12,7 +12,9 @@
 
 mod app;
 mod backends;
+mod budget;
 mod cache;
+mod certs;
 mod config;
 mod keys;
 mod limits;
@@ -36,7 +38,7 @@ use tracing::{error, info, warn};
 use crate::{
     app::{AppState, Shared},
     backends::{parse_routes, Pool, RouteDef},
-    config::{split_list, validate_upstream, Config},
+    config::{split_list, validate_upstream, Challenge, Config},
     keys::{KeyStore, Registry, Role},
     limits::Limits,
     metrics::Metrics,
@@ -132,7 +134,7 @@ fn load_keys(cfg: &Config, registry: &Registry) -> Result<KeyStore, Vec<String>>
             )]);
         }
     }
-    Ok(registry.build(defs, cfg.key_rpm))
+    Ok(registry.build(defs, cfg.key_rpm, cfg.key_budget))
 }
 
 fn load_upstreams(cfg: &Config) -> Result<Vec<String>, Vec<String>> {
@@ -347,6 +349,7 @@ async fn run(cfg: Config, instance: String) -> ExitCode {
         });
     }
 
+    let mut dns01 = None;
     let tls = match (&cfg.tls_cert, &cfg.tls_key) {
         (Some(c), Some(k)) => match RustlsConfig::from_pem_file(c, k).await {
             Ok(t) => Some(t),
@@ -355,10 +358,36 @@ async fn run(cfg: Config, instance: String) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        _ if cfg.acme() && cfg.acme_challenge == Challenge::Dns01 => {
+            match certs::Manager::new(&cfg, limits.clone(), app::instance_id()) {
+                Ok((manager, resolver)) => {
+                    dns01 = Some(manager);
+                    match rustls::ServerConfig::builder_with_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+                    {
+                        Ok(b) => {
+                            let mut sc = b.with_no_client_auth().with_cert_resolver(resolver);
+                            sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                            Some(RustlsConfig::from_config(Arc::new(sc)))
+                        }
+                        Err(e) => {
+                            error!("{e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                Err(e) => {
+                    error!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         _ => None,
     };
 
-    let acme = if cfg.acme() {
+    let acme = if cfg.acme() && cfg.acme_challenge == Challenge::TlsAlpn01 {
         match acme_acceptor(&cfg) {
             Ok(a) => Some(a),
             Err(e) => {
@@ -381,6 +410,16 @@ async fn run(cfg: Config, instance: String) -> ExitCode {
         instance,
     ));
     spawn_reloader(state.clone(), tls.clone());
+    if let Some(m) = dns01 {
+        tokio::spawn(m.run());
+    }
+    let meters = match telemetry::init_metrics(&cfg, &state.instance, &state) {
+        Ok(m) => m,
+        Err(e) => {
+            error!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let handle = axum_server::Handle::new();
     tokio::spawn(shutdown(state.clone(), handle.clone()));
@@ -418,6 +457,7 @@ async fn run(cfg: Config, instance: String) -> ExitCode {
         }
         (None, None) => axum_server::bind(cfg.bind).handle(handle).serve(svc).await,
     };
+    telemetry::shutdown_metrics(meters);
     match result {
         Ok(()) => {
             info!("shutdown complete");
@@ -678,6 +718,8 @@ async fn healthcheck() -> ExitCode {
     // its domain name, resolved to the local address.
     let host = match cfg.acme_domains.first() {
         Some(d) => {
+            // A wildcard isn't a name you can connect to; its base name is.
+            let d = d.trim_start_matches("*.");
             client = client.resolve(d, addr);
             format!("{d}:{}", addr.port())
         }

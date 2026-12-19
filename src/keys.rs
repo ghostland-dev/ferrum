@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! # name      key or sha256:<hex>                                    options
-//! alice       3f6c0e...                                              rpm=120
+//! alice       3f6c0e...                                              rpm=120 tokens=1m/day
 //! grafana     sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b...  role=admin
 //! ```
 
@@ -16,6 +16,8 @@ use std::{
 
 use governor::{clock::DefaultClock, state::InMemoryState, state::NotKeyed, Quota, RateLimiter};
 use sha2::{Digest, Sha256};
+
+use crate::budget::{Budget, LocalUsage};
 use subtle::{ConditionallySelectable, ConstantTimeEq};
 
 pub type DirectLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
@@ -33,6 +35,10 @@ pub struct KeyStats {
     /// Tokens reported by backends for this key's requests.
     pub prompt_tokens: AtomicU64,
     pub completion_tokens: AtomicU64,
+    /// Requests refused because the key's token budget was used up.
+    pub budget_exceeded: AtomicU64,
+    /// Tokens used in the current budget window, on this instance.
+    pub budget_used: LocalUsage,
 }
 
 #[derive(Clone)]
@@ -43,6 +49,7 @@ pub struct KeyEntry {
     /// Requests per minute, 0 = unlimited.
     pub rpm: u32,
     pub limiter: Option<Arc<DirectLimiter>>,
+    pub budget: Option<Budget>,
     pub stats: Arc<KeyStats>,
 }
 
@@ -59,6 +66,7 @@ pub struct KeyDef {
     pub digest: [u8; 32],
     pub role: Role,
     pub rpm: Option<u32>,
+    pub budget: Option<Budget>,
 }
 
 pub fn sha256(b: &[u8]) -> [u8; 32] {
@@ -103,7 +111,7 @@ pub fn parse_file(text: &str) -> Result<Vec<KeyDef>, Vec<String>> {
         let mut parts = line.split_whitespace();
         let (Some(name), Some(secret)) = (parts.next(), parts.next()) else {
             errors.push(format!(
-                "line {}: expected `name key [role=admin] [rpm=N]`",
+                "line {}: expected `name key [role=admin] [rpm=N] [tokens=N/period]`",
                 n + 1
             ));
             continue;
@@ -134,6 +142,7 @@ pub fn parse_file(text: &str) -> Result<Vec<KeyDef>, Vec<String>> {
             digest,
             role: Role::User,
             rpm: None,
+            budget: None,
         };
         for opt in parts {
             match opt.split_once('=') {
@@ -142,6 +151,11 @@ pub fn parse_file(text: &str) -> Result<Vec<KeyDef>, Vec<String>> {
                 Some(("rpm", v)) => match v.parse() {
                     Ok(v) => def.rpm = Some(v),
                     Err(_) => errors.push(format!("line {} ({name}): invalid rpm {v:?}", n + 1)),
+                },
+                Some(("tokens", "none")) => def.budget = Some(Budget::NONE),
+                Some(("tokens", v)) => match Budget::parse(v) {
+                    Ok(b) => def.budget = Some(b),
+                    Err(e) => errors.push(format!("line {} ({name}): {e}", n + 1)),
                 },
                 _ => errors.push(format!("line {} ({name}): unknown option {opt:?}", n + 1)),
             }
@@ -168,6 +182,7 @@ pub fn env_defs(api: &[String], admin: &[String]) -> Result<Vec<KeyDef>, Vec<Str
                     digest,
                     role,
                     rpm: None,
+                    budget: None,
                 }),
                 Err(e) => errors.push(format!(
                     "{} entry {}: {e}",
@@ -196,7 +211,12 @@ pub struct Registry {
 }
 
 impl Registry {
-    pub fn build(&self, defs: Vec<KeyDef>, default_rpm: u32) -> KeyStore {
+    pub fn build(
+        &self,
+        defs: Vec<KeyDef>,
+        default_rpm: u32,
+        default_budget: Option<Budget>,
+    ) -> KeyStore {
         let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         let mut lims = self.limiters.lock().unwrap_or_else(|e| e.into_inner());
         let entries: Vec<KeyEntry> = defs
@@ -215,6 +235,12 @@ impl Registry {
                     role: d.role,
                     rpm,
                     limiter,
+                    budget: match d.budget {
+                        Some(b) if b == Budget::NONE => None,
+                        Some(b) => Some(b),
+                        None if d.role == Role::User => default_budget,
+                        None => None,
+                    },
                 }
             })
             .collect();
@@ -261,7 +287,7 @@ mod tests {
     use super::*;
 
     fn store(text: &str) -> KeyStore {
-        Registry::default().build(parse_file(text).unwrap(), 0)
+        Registry::default().build(parse_file(text).unwrap(), 0, None)
     }
 
     #[test]
@@ -291,6 +317,20 @@ mod tests {
     }
 
     #[test]
+    fn token_budgets() {
+        let r = Registry::default();
+        let defs = parse_file(
+            "a 0123456789abcdef-1 tokens=2m/month\nb 0123456789abcdef-2\nc 0123456789abcdef-3 tokens=none",
+        )
+        .unwrap();
+        let s = r.build(defs, 0, Budget::parse("1k/day").ok());
+        assert_eq!(s.entries[0].budget.unwrap().to_string(), "2000000/month");
+        assert_eq!(s.entries[1].budget.unwrap().to_string(), "1000/day");
+        assert!(s.entries[2].budget.is_none());
+        assert!(parse_file("a 0123456789abcdef-1 tokens=5/year").is_err());
+    }
+
+    #[test]
     fn duplicate_names_rejected() {
         assert!(parse_file("a 0123456789abcdef-1\na 0123456789abcdef-2").is_err());
     }
@@ -302,22 +342,24 @@ mod tests {
             &["0123456789abcdef-2".into()],
         )
         .unwrap();
-        let s = Registry::default().build(defs, 30);
+        let s = Registry::default().build(defs, 30, Budget::parse("100/day").ok());
         assert_eq!(&*s.entries[0].name, "key-1");
         assert_eq!(s.entries[1].role, Role::Admin);
         assert_eq!(s.entries[0].rpm, 30);
+        assert_eq!(s.entries[0].budget.unwrap().tokens, 100);
+        assert!(s.entries[1].budget.is_none(), "admin keys have no budget");
         assert!(env_defs(&["short".into()], &[]).is_err());
     }
 
     #[test]
     fn stats_survive_reload() {
         let r = Registry::default();
-        let a = r.build(parse_file("a 0123456789abcdef-1").unwrap(), 0);
+        let a = r.build(parse_file("a 0123456789abcdef-1").unwrap(), 0, None);
         a.entries[0]
             .stats
             .requests
             .fetch_add(5, std::sync::atomic::Ordering::Relaxed);
-        let b = r.build(parse_file("a 0123456789abcdef-9").unwrap(), 0);
+        let b = r.build(parse_file("a 0123456789abcdef-9").unwrap(), 0, None);
         assert_eq!(
             b.entries[0]
                 .stats
