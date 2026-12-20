@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>About the author: Ferrum</title>
+<meta name="description" content="Ismail Mouyahada, software and DevOps engineer based in Rouen, France: who builds Ferrum, and his other open-source projects.">
+<meta name="theme-color" content="#e2571c">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script>try{var t=localStorage.getItem("ferrum-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+</head>
+<body class="about-page">
+
+<header class="nav">
+  <div class="wrap nav-inner">
+    <a class="brand" href="./" aria-label="Ferrum home"><img src="logo.svg" alt="" width="30" height="30"><span>Ferrum</span><em>about</em></a>
+    <nav id="site-nav" aria-label="Sections">
+      <a href="./#use-cases">Use cases</a>
+      <a href="./#failover">Simulator</a>
+      <a href="./#configure">Config generator</a>
+      <a href="docs.html">Documentation</a>
+      <a href="about.html" class="active" aria-current="page">About</a>
+    </nav>
+    <div class="nav-actions">
+      <button id="theme" class="icon-btn" type="button" aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
+      <a class="btn small" href="https://github.com/ghostland-dev/ferrum">GitHub</a>
+      <button id="menu" class="icon-btn menu-btn" type="button" aria-label="Open the menu" aria-expanded="false" aria-controls="site-nav">☰</button>
+    </div>
+  </div>
+</header>
+
+<main>
+  <section class="about-hero">
+    <div class="wrap about-intro">
+      <div class="monogram" aria-hidden="true"><span>IM</span></div>
+      <div>
+        <p class="eyebrow">The person behind Ferrum</p>
+        <h1>Ismail Mouyahada</h1>
+        <p class="about-role">Software engineer &amp; DevOps · Rouen, France</p>
+        <p class="lead">
+          I build and run the plumbing that software needs to reach people: CI/CD pipelines, Kubernetes, cloud platforms
+          and the monitoring that tells you when something is wrong. In my own time I write small open-source tools,
+          mostly to understand a problem better by trying to solve it properly.
+        </p>
+        <div class="about-links">
+          <a class="btn" href="https://github.com/ghostland-dev" rel="me">GitHub</a>
+          <a class="btn ghost" href="https://www.linkedin.com/in/ismail-mouyahada/" rel="me">LinkedIn</a>
+          <a class="btn ghost" href="https://www.ismail-mouyahada.com" rel="me">ismail-mouyahada.com</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band about-section">
+    <div class="wrap two-col">
+      <div>
+        <p class="eyebrow">A few words</p>
+        <h2>Why Ferrum</h2>
+        <p>
+          Ferrum is my attempt at a tool I would want on call: one binary that serves a website and puts a set of model
+          servers behind a single, careful endpoint, with failover, keys, limits and metrics, and with documentation that
+          says what it does not do as plainly as what it does.
+        </p>
+        <p>
+          It is a personal project, built in the open. If something is unclear, wrong or missing, an issue or a pull
+          request is genuinely welcome, and I learn a lot from both.
+        </p>
+      </div>
+      <div>
+        <p class="eyebrow">What I try to get right</p>
+        <ul class="values">
+          <li><b>Secure defaults.</b> Nothing open until someone decides it should be.</li>
+          <li><b>Boring operations.</b> Health checks, graceful drains, clear logs: the things you thank yourself for at 3 a.m.</li>
+          <li><b>Honest documentation.</b> Limits written next to features.</li>
+          <li><b>Small tools.</b> Fewer moving parts, fewer surprises.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="about-section">
+    <div class="wrap">
+      <p class="eyebrow">Path so far</p>
+      <h2>Experience</h2>
+      <ol class="timeline">
+        <li><span class="when">2025 – 2026</span><div><b>Platform software engineer</b>, Believe<p>CI/CD pipelines, platform components, production monitoring.</p></div></li>
+        <li><span class="when">2024 – 2026</span><div><b>Master's degree</b>, software architecture and information systems, CESI</div></li>
+        <li><span class="when">2024 – 2025</span><div><b>DevOps engineer</b>, Access Energies<p>Docker, Kubernetes, CI/CD, cloud infrastructure.</p></div></li>
+        <li><span class="when">2021 – 2024</span><div><b>Developer</b>, Access Energies<p>Full-stack business applications, ERP deployment.</p></div></li>
+      </ol>
+      <p class="note">Currently open to DevOps, platform engineering and cloud roles, in Rouen, Paris or remote.</p>
+    </div>
+  </section>
+
+  <section class="band about-section">
+    <div class="wrap">
+      <p class="eyebrow">Other open-source work</p>
+      <h2>Projects</h2>
+      <p class="sub">Some are tools I use, some are prototypes I built to learn; the prototypes are marked as such.</p>
+
+      <h3 class="proj-group">Security and DevOps</h3>
+      <div class="proj-grid">
+        <a class="proj" href="https://github.com/dso-cli/dso-cli"><b>DSO</b><span>Local DevSecOps assistant for the command line: runs 20+ security tools (SAST, secrets, dependencies, IaC, containers, SBOM) and proposes fixes.</span><em>CLI · local AI</em></a>
+        <a class="proj" href="https://github.com/ghostland-dev/infrashape"><b>InfraShape</b><span>Turns Terraform, Kubernetes, Helm, Docker, Ansible and CI/CD files into live diagrams, with a security analyzer, in the browser.</span><em>TypeScript</em></a>
+        <a class="proj" href="https://github.com/ghostland-dev/safebump"><b>safebump</b><span>Tells you whether a dependency upgrade breaks your code before you merge it, by diffing the package API and checking every call site.</span><em>TypeScript</em></a>
+        <a class="proj" href="https://github.com/ghostland-dev/mandat"><b>mandat</b><span>Verifiable permissions for AI agents: signed mandates, taint tracking for untrusted data, tamper-evident receipts. Prototype.</span><em>Go</em></a>
+        <a class="proj" href="https://github.com/ghostland-dev/sceau"><b>sceau</b><span>Hybrid file encryption with ML-KEM, ECDH P-384 and AES-256-GCM. Unaudited prototype.</span><em>Go</em></a>
+        <a class="proj" href="https://github.com/ghostland-dev/kubernetes-yaml-generator"><b>Kubernetes YAML Generator</b><span>Secure-by-default Kubernetes manifests generated in the browser, with a built-in review.</span><em>React · TypeScript</em></a>
+        <a class="proj" href="https://github.com/ghostland-dev/self-deploy"><b>self-deploy</b><span>Interactive scripts to set up a personal production server.</span><em>Shell</em></a>
+      </div>
+
+      <h3 class="proj-group">Computer vision and AI</h3>
+      <div class="proj-grid">
+        <a class="proj" href="https://github.com/ghostland-dev/opencv-projects"><b>Computer Vision Showcase</b><span>Five computer vision and AI projects in one place, each with a live demo in the browser.</span><em>OpenCV · YOLO11 · PyTorch</em></a>
+        <a class="proj" href="https://github.com/ghostland-dev/parking-spot-detector"><b>Parking Spot Detector</b><span>Counts free and occupied spots in any car park photo; two YOLO11 models run in the browser with WebGPU.</span><em>ONNX Runtime Web</em></a>
+        <a class="proj" href="https://github.com/ghostland-dev/stream-text-blur"><b>Stream Text Blur</b><span>Finds and hides emails, keys and passwords in screenshots and stream frames with OCR, before you go live.</span><em>Tesseract · OpenCV</em></a>
+        <a class="proj" href="https://github.com/ghostland-dev/geo-exploration-ai"><b>Geo Exploration AI</b><span>Geological and mining exploration: multimodal analysis, 3D subsurface model, drilling optimization.</span><em>Python · Streamlit</em></a>
+        <a class="proj" href="https://github.com/ghostland-dev/creative-ai-engine"><b>Creative AI Engine</b><span>Prototype that generates ideas, art briefs, poems, music sketches and scientific concepts.</span><em>PyTorch · Flask</em></a>
+        <a class="proj" href="https://github.com/ghostland-dev/pyqt-screen-recorder"><b>PyQt Screen Recorder</b><span>Cross-platform screen and microphone recorder with live preview.</span><em>PyQt6 · OpenCV</em></a>
+      </div>
+
+      <h3 class="proj-group">Web, games and experiments</h3>
+      <div class="proj-grid">
+        <a class="proj" href="https://github.com/ghostland-dev/drone-arena-3d"><b>Drone Arena 3D</b><span>A drone combat game that runs in the browser.</span><em>Three.js</em></a>
+        <a class="proj" href="https://github.com/ghostland-dev/weather-api-golang"><b>Weather API</b><span>A RESTful weather API in Go, built to practise concurrency and deployment.</span><em>Go · Docker</em></a>
+        <a class="proj" href="https://github.com/ghostland-dev/nostr-voting"><b>nostr-voting</b><span>Voting app on the Nostr protocol, with an admin panel to create polls.</span><em>React · Tailwind</em></a>
+        <a class="proj" href="https://github.com/ghostland-dev/weather-station"><b>Weather station</b><span>A Raspberry Pi weather station from my studies: sensors, data collection and a simple display.</span><em>Raspberry Pi</em></a>
+      </div>
+
+      <p class="more"><a href="https://github.com/ghostland-dev?tab=repositories">See every repository on GitHub →</a></p>
+    </div>
+  </section>
+
+  <section class="about-section">
+    <div class="wrap about-contact">
+      <h2>Say hello</h2>
+      <p class="sub">For Ferrum, issues and discussions on GitHub are best. For anything else, LinkedIn or my website.</p>
+      <div class="about-links">
+        <a class="btn" href="https://github.com/ghostland-dev/ferrum/issues">Open an issue</a>
+        <a class="btn ghost" href="https://www.linkedin.com/in/ismail-mouyahada/">LinkedIn</a>
+        <a class="btn ghost" href="https://www.ismail-mouyahada.com">Website</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-inner">
+    <div class="brand"><img src="logo.svg" alt="" width="24" height="24"><span>Ferrum</span></div>
+    <p>Released under the MIT license. <a href="https://github.com/ghostland-dev/ferrum">Source on GitHub</a> · <a href="docs.html">Documentation</a></p>
+  </div>
+</footer>
+
+<script src="nav.js"></script>
+</body>
+</html>

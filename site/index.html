@@ -16,8 +16,8 @@
 
 <header class="nav">
   <div class="wrap nav-inner">
-    <a class="brand" href="#top" aria-label="Ferrum home"><img src="logo.svg" alt="" width="30" height="30"><span>Ferrum</span><em>v0.4</em></a>
-    <nav aria-label="Sections">
+    <a class="brand" href="#top" aria-label="Ferrum home"><img src="logo.svg" alt="" width="30" height="30"><span>Ferrum</span><em>v0.6</em></a>
+    <nav id="site-nav" aria-label="Sections">
       <a href="#why">Why</a>
       <a href="#use-cases">Use cases</a>
       <a href="#failover">Failover</a>
@@ -27,10 +27,12 @@
       <a href="#cluster">Cluster</a>
       <a href="#status">Status</a>
       <a href="docs.html">Docs</a>
+      <a href="about.html">About</a>
     </nav>
     <div class="nav-actions">
       <button id="theme" class="icon-btn" type="button" aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
       <a class="btn small" href="https://github.com/ghostland-dev/ferrum">GitHub</a>
+      <button id="menu" class="icon-btn menu-btn" type="button" aria-label="Open the menu" aria-expanded="false" aria-controls="site-nav">☰</button>
     </div>
   </div>
 </header>
@@ -341,10 +343,11 @@ helm install ferrum deploy/helm/ferrum --set keys.existingSecret=ferrum-keys</co
 <footer class="foot">
   <div class="wrap foot-inner">
     <div class="brand"><img src="logo.svg" alt="" width="24" height="24"><span>Ferrum</span></div>
-    <p>Released under the MIT license. <a href="https://github.com/ghostland-dev/ferrum">Source on GitHub</a>, <a href="https://github.com/ghostland-dev/ferrum/releases">releases</a>, <a href="https://github.com/ghostland-dev/ferrum/blob/main/CHANGELOG.md">changelog</a> and <a href="https://github.com/ghostland-dev/ferrum/blob/main/CONTRIBUTING.md">contributing guide</a>.</p>
+    <p>Released under the MIT license. <a href="https://github.com/ghostland-dev/ferrum">Source on GitHub</a>, <a href="https://github.com/ghostland-dev/ferrum/releases">releases</a>, <a href="https://github.com/ghostland-dev/ferrum/blob/main/CHANGELOG.md">changelog</a> and <a href="https://github.com/ghostland-dev/ferrum/blob/main/CONTRIBUTING.md">contributing guide</a>. Made by <a href="about.html">Ismail Mouyahada</a>.</p>
   </div>
 </footer>
 
+<script src="nav.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

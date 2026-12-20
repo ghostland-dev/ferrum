@@ -183,6 +183,9 @@
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (mermaidLoad) drawDiagrams(); });
 
   const nav = $("#doc-nav");
+  const side = $(".docs-side"), contents = $("#docs-menu");
+  const openContents = (open) => { side.classList.toggle("open", open); contents.setAttribute("aria-expanded", String(open)); };
+  contents.addEventListener("click", () => openContents(!side.classList.contains("open")));
   let group = "";
   for (const d of DOCS) {
     if (d.group !== group) { group = d.group; nav.insertAdjacentHTML("beforeend", `<p class="eyebrow">${group}</p>`); }
@@ -228,6 +231,7 @@
       e.preventDefault();
       const u = new URL(a.href);
       $("#doc-results").hidden = true;
+      openContents(false);
       show(u.searchParams.get("p"), decodeURIComponent(u.hash.slice(1)), true);
     }
   });
