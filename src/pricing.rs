@@ -65,7 +65,7 @@ impl Prices {
                 Pattern::Prefix(p) => prefixes.push((p.clone(), d.price)),
             }
         }
-        prefixes.sort_by(|a: &(String, Price), b| b.0.len().cmp(&a.0.len()));
+        prefixes.sort_by_key(|p: &(String, Price)| std::cmp::Reverse(p.0.len()));
         Self {
             exact,
             prefixes,
