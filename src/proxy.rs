@@ -1,9 +1,11 @@
 //! The `/v1/*` reverse proxy: backend selection, failover before the first byte,
-//! unbuffered streaming, per-backend metrics and the optional response cache.
+//! unbuffered streaming, translation for Anthropic and Gemini backends, per-backend metrics,
+//! spend and the optional response cache.
 
 use std::{
+    io,
     pin::Pin,
-    sync::{atomic::Ordering::Relaxed, Arc},
+    sync::{atomic::Ordering::Relaxed, Arc, Mutex},
     task::{Context, Poll},
     time::Instant,
 };
@@ -25,14 +27,17 @@ use crate::{
     cache::{Cache, CacheKey},
     keys::KeyEntry,
     telemetry,
+    translate::{self, Provider, UsageCell},
     usage::Tail,
 };
+
+type BodyStream = BoxStream<'static, io::Result<Bytes>>;
 
 /// Wraps a backend's body stream: keeps per-backend and global gauges accurate until the
 /// stream ends (or the client disconnects), feeds the cache when the response is cacheable,
 /// and reads the token usage at the end of successful responses.
 struct Tracked {
-    inner: BoxStream<'static, reqwest::Result<Bytes>>,
+    inner: BodyStream,
     state: AppState,
     backend: Arc<Backend>,
     group: Arc<GroupStats>,
@@ -40,13 +45,16 @@ struct Tracked {
     start: Instant,
     tee: Option<(CacheKey, Option<String>, Vec<u8>)>,
     tail: Option<Tail>,
+    /// Usage given by the translator, for translated backends.
+    reported: Option<UsageCell>,
+    model: Option<Arc<str>>,
     span: Span,
     done: bool,
     failed: bool,
 }
 
 impl Stream for Tracked {
-    type Item = reqwest::Result<Bytes>;
+    type Item = io::Result<Bytes>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
@@ -92,13 +100,32 @@ impl Drop for Tracked {
         if !self.done {
             return;
         }
-        if let Some(u) = self.tail.as_ref().and_then(Tail::usage) {
+        let usage = match &self.reported {
+            Some(cell) => cell.lock().ok().and_then(|mut c| c.take()),
+            None => self.tail.as_ref().and_then(Tail::usage),
+        };
+        if let Some(u) = usage {
             self.backend.tokens.add(u.prompt, u.completion);
             self.group.tokens.add(u.prompt, u.completion);
+            let prices = self.state.prices.load();
+            let cost = prices.cost(self.model.as_deref(), u);
+            match cost {
+                Some(c) => {
+                    self.group.spend.add(c);
+                    self.span.record("ferrum.cost", crate::pricing::money(c));
+                }
+                None if !prices.is_empty() => self.state.metrics.unpriced.inc(),
+                None => {}
+            }
             if let Some(k) = &self.key {
                 k.stats.prompt_tokens.fetch_add(u.prompt, Relaxed);
                 k.stats.completion_tokens.fetch_add(u.completion, Relaxed);
-                self.state.limits.record_tokens(k, u.prompt, u.completion);
+                if let Some(c) = cost {
+                    k.stats.spend.fetch_add(c, Relaxed);
+                }
+                self.state
+                    .limits
+                    .record_usage(k, u.prompt, u.completion, cost);
             }
             self.span.record("gen_ai.usage.input_tokens", u.prompt);
             self.span.record("gen_ai.usage.output_tokens", u.completion);
@@ -137,6 +164,60 @@ fn model_not_found(model: &str) -> Response {
         body,
     )
         .into_response()
+}
+
+fn openai_error(code: StatusCode, kind: &str, err_code: &str, msg: &str) -> Response {
+    let body = format!(
+        r#"{{"error":{{"message":"{}","type":"{kind}","code":"{err_code}"}}}}"#,
+        crate::metrics::json_escape(msg)
+    );
+    (code, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+/// Reads a whole response and hands it to `convert`, for answers that are translated in
+/// one piece.
+fn buffered(
+    mut inner: BoxStream<'static, reqwest::Result<Bytes>>,
+    convert: impl FnOnce(&[u8]) -> Vec<u8> + Send + 'static,
+) -> BodyStream {
+    futures_util::stream::once(async move {
+        let mut buf = Vec::new();
+        while let Some(chunk) = inner.next().await {
+            let chunk = chunk.map_err(io::Error::other)?;
+            if buf.len() + chunk.len() > translate::MAX_BUFFERED {
+                return Err(io::Error::other("backend answer too large to translate"));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(Bytes::from(convert(&buf)))
+    })
+    .boxed()
+}
+
+/// Translates an event stream as it arrives.
+fn translated_stream(
+    inner: BoxStream<'static, reqwest::Result<Bytes>>,
+    t: translate::Stream,
+) -> BodyStream {
+    futures_util::stream::unfold((inner, Some(t)), |(mut inner, mut t)| async move {
+        let tr = t.as_mut()?;
+        loop {
+            match inner.next().await {
+                Some(Ok(chunk)) => {
+                    let out = tr.push(&chunk);
+                    if !out.is_empty() {
+                        return Some((Ok(Bytes::from(out)), (inner, t)));
+                    }
+                }
+                Some(Err(e)) => return Some((Err(io::Error::other(e)), (inner, None))),
+                None => {
+                    let out = tr.finish();
+                    return Some((Ok(Bytes::from(out)), (inner, None)));
+                }
+            }
+        }
+    })
+    .boxed()
 }
 
 fn cached_response(e: crate::cache::Entry) -> Response {
@@ -209,8 +290,47 @@ pub async fn proxy(State(s): State<AppState>, req: Request) -> Response {
     let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::POST);
 
+    // Translated requests, once per provider. Backends whose provider can't serve this
+    // endpoint are left out; an untranslatable request is refused before any backend is used.
+    let mut outbound: Vec<(Provider, translate::Outbound)> = Vec::new();
+    let mut order = order;
+    for p in [Provider::Anthropic, Provider::Gemini] {
+        if !order.iter().any(|b| b.provider == p) {
+            continue;
+        }
+        match translate::request(p, path_q, &bytes, s.cfg.translate_max_tokens) {
+            Ok(o) => outbound.push((p, o)),
+            Err(translate::Error::Unsupported) => order.retain(|b| b.provider != p),
+            Err(translate::Error::Invalid(msg)) => {
+                return log_model(openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "translation_failed",
+                    &msg,
+                ))
+            }
+        }
+    }
+    if order.is_empty() {
+        return log_model(openai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "unsupported_endpoint",
+            &format!(
+                "{} is not available on the backends of route {}: Anthropic and Gemini backends only serve /v1/chat/completions",
+                parts.uri.path(),
+                group.name
+            ),
+        ));
+    }
+    let model_arc: Option<Arc<str>> = model.as_deref().map(Arc::from);
+
     for (pos, b) in order.iter().enumerate() {
         let last = pos + 1 == order.len();
+        let translation = outbound
+            .iter()
+            .find(|(p, _)| *p == b.provider)
+            .map(|(_, o)| o);
         b.requests.inc();
         b.active.fetch_add(1, Relaxed);
         let t0 = Instant::now();
@@ -224,38 +344,83 @@ pub async fn proxy(State(s): State<AppState>, req: Request) -> Response {
                 error.type = Empty,
                 http.request.method = %parts.method,
                 http.response.status_code = Empty,
-                url.full = %format!("{}{}", b.url, parts.uri.path()),
+                url.full = %format!("{}{}", b.base, translation.map(|t| t.path.split('?').next().unwrap_or_default()).unwrap_or(parts.uri.path())),
                 server.address = %b.url,
                 gen_ai.request.model = model.as_deref().unwrap_or_default(),
                 gen_ai.usage.input_tokens = Empty,
                 gen_ai.usage.output_tokens = Empty,
                 ferrum.route = %group.name,
                 ferrum.attempt = pos + 1,
+                ferrum.provider = b.provider.as_str(),
+                ferrum.cost = Empty,
             )
         } else {
             Span::none()
         };
 
-        let mut rb = s
-            .client
-            .request(method.clone(), format!("{}{}", b.url, path_q));
-        // Header allow-list: the client's Authorization is never forwarded.
-        for name in [header::CONTENT_TYPE, header::ACCEPT] {
-            if let Some(v) = parts.headers.get(&name) {
-                rb = rb.header(name.as_str(), v.as_bytes());
+        let mut rb = match translation {
+            None => {
+                let mut rb = s
+                    .client
+                    .request(method.clone(), format!("{}{}", b.base, path_q));
+                // Header allow-list: the client's Authorization is never forwarded.
+                for name in [header::CONTENT_TYPE, header::ACCEPT] {
+                    if let Some(v) = parts.headers.get(&name) {
+                        rb = rb.header(name.as_str(), v.as_bytes());
+                    }
+                }
+                if parts.method != Method::GET && parts.method != Method::HEAD {
+                    rb = rb.body(bytes.clone());
+                }
+                if let Some(k) = &s.cfg.upstream_api_key {
+                    rb = rb.bearer_auth(k);
+                }
+                rb
             }
-        }
+            Some(t) => {
+                let rb = s
+                    .client
+                    .post(format!("{}{}", b.base, t.path))
+                    .header(header::CONTENT_TYPE.as_str(), "application/json")
+                    .header(
+                        header::ACCEPT.as_str(),
+                        if t.stream {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        },
+                    )
+                    .body(t.body.clone());
+                match b.provider {
+                    Provider::Anthropic => {
+                        let rb = rb.header("anthropic-version", translate::ANTHROPIC_VERSION);
+                        match s
+                            .cfg
+                            .anthropic_api_key
+                            .as_ref()
+                            .or(s.cfg.upstream_api_key.as_ref())
+                        {
+                            Some(k) => rb.header("x-api-key", k),
+                            None => rb,
+                        }
+                    }
+                    _ => match s
+                        .cfg
+                        .gemini_api_key
+                        .as_ref()
+                        .or(s.cfg.upstream_api_key.as_ref())
+                    {
+                        Some(k) => rb.header("x-goog-api-key", k),
+                        None => rb,
+                    },
+                }
+            }
+        };
         if let Some(id) = &request_id {
             rb = rb.header("x-request-id", &**id);
         }
         for (k, v) in telemetry::headers_for(&span) {
             rb = rb.header(k.as_str(), v.as_bytes());
-        }
-        if parts.method != Method::GET && parts.method != Method::HEAD {
-            rb = rb.body(bytes.clone());
-        }
-        if let Some(k) = &s.cfg.upstream_api_key {
-            rb = rb.bearer_auth(k);
         }
 
         match rb.send().await {
@@ -281,11 +446,16 @@ pub async fn proxy(State(s): State<AppState>, req: Request) -> Response {
                 if code >= 500 {
                     b.errors.inc();
                 }
-                let content_type = resp
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
+                let ok = (200..300).contains(&code);
+                let content_type = match translation {
+                    Some(t) if ok && t.stream => Some("text/event-stream".to_string()),
+                    Some(_) => Some("application/json".to_string()),
+                    None => resp
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from),
+                };
                 let sse = content_type
                     .as_deref()
                     .is_some_and(|c| c.starts_with("text/event-stream"));
@@ -295,10 +465,11 @@ pub async fn proxy(State(s): State<AppState>, req: Request) -> Response {
                     .map(|k| (k, content_type.clone(), Vec::new()));
 
                 let mut out = Response::builder().status(code);
-                for name in [header::CONTENT_TYPE, header::CACHE_CONTROL] {
-                    if let Some(v) = resp.headers().get(name.as_str()) {
-                        out = out.header(name, v.as_bytes());
-                    }
+                if let Some(ct) = &content_type {
+                    out = out.header(header::CONTENT_TYPE, ct.as_str());
+                }
+                if let Some(v) = resp.headers().get(header::CACHE_CONTROL.as_str()) {
+                    out = out.header(header::CACHE_CONTROL, v.as_bytes());
                 }
                 // Stop nginx and friends from buffering tokens.
                 out = out.header("x-accel-buffering", "no");
@@ -306,16 +477,46 @@ pub async fn proxy(State(s): State<AppState>, req: Request) -> Response {
                     out = out.header("x-ferrum-cache", HeaderValue::from_static("miss"));
                 }
 
+                let raw = resp.bytes_stream().boxed();
+                let (inner, reported) = match translation {
+                    None => (raw.map(|r| r.map_err(io::Error::other)).boxed(), None),
+                    Some(t) => {
+                        let cell: UsageCell = Arc::new(Mutex::new(None));
+                        let provider = b.provider;
+                        let inner = if !ok {
+                            buffered(raw, move |body| translate::error_body(provider, code, body))
+                        } else if t.stream {
+                            translated_stream(
+                                raw,
+                                translate::Stream::new(
+                                    provider,
+                                    model.as_deref().unwrap_or_default(),
+                                    t.include_usage,
+                                    cell.clone(),
+                                ),
+                            )
+                        } else {
+                            let c = cell.clone();
+                            let m = model.clone().unwrap_or_default();
+                            buffered(raw, move |body| {
+                                translate::response_body(provider, &m, body, &c)
+                            })
+                        };
+                        (inner, Some(cell))
+                    }
+                };
                 s.metrics.active_streams.fetch_add(1, Relaxed);
                 let stream = Tracked {
-                    inner: resp.bytes_stream().boxed(),
+                    inner,
                     state: s.clone(),
                     backend: b.clone(),
                     group: group.stats.clone(),
                     key: caller.clone(),
                     start: t0,
                     tee,
-                    tail: (200..300).contains(&code).then(Tail::default),
+                    tail: (ok && reported.is_none()).then(Tail::default),
+                    reported,
+                    model: model_arc.clone(),
                     span,
                     done: false,
                     failed: false,

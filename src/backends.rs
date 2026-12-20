@@ -20,10 +20,16 @@ use tracing::{info, warn};
 use crate::{
     config::LbStrategy,
     metrics::{Counter, Histogram},
+    translate::Provider,
 };
 
 pub struct Backend {
+    /// The URL as configured, provider prefix included: the backend's name in metrics.
     pub url: String,
+    /// The URL requests are sent to, without the provider prefix.
+    pub base: String,
+    /// The API the backend speaks.
+    pub provider: Provider,
     /// Milliseconds since start-up until which the backend is paused.
     pub down_until: AtomicU64,
     /// Requests currently using this backend, streams included.
@@ -53,7 +59,10 @@ impl Tokens {
 
 impl Backend {
     pub fn new(url: String) -> Self {
+        let (provider, base) = Provider::split(&url);
         Self {
+            base: base.to_string(),
+            provider,
             url,
             down_until: AtomicU64::new(0),
             active: AtomicI64::new(0),
@@ -102,6 +111,8 @@ pub struct RouteDef {
 pub struct GroupStats {
     pub requests: Counter,
     pub tokens: Tokens,
+    /// Spend of the route's responses, in nanos of the price currency.
+    pub spend: Counter,
 }
 
 pub struct Group {
@@ -410,7 +421,7 @@ pub fn spawn_health_checks(
             t.tick().await;
             let list = pool.all();
             let probes = list.iter().map(|b| {
-                let url = format!("{}{}", b.url, path);
+                let url = format!("{}{}", b.base, path);
                 let req = client.get(url).timeout(timeout).send();
                 async move { (b.clone(), req.await) }
             });

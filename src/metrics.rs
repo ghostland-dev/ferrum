@@ -117,6 +117,8 @@ pub struct Metrics {
     pub health_check_failures: Counter,
     pub reloads: Counter,
     pub reload_errors: Counter,
+    /// Responses with token usage but no price for their model (with a price table).
+    pub unpriced: Counter,
     pub request_duration: Histogram,
     pub next_id: AtomicU64,
 }
@@ -139,6 +141,7 @@ impl Default for Metrics {
             health_check_failures: Counter::default(),
             reloads: Counter::default(),
             reload_errors: Counter::default(),
+            unpriced: Counter::default(),
             request_duration: Histogram::default(),
             next_id: AtomicU64::new(0),
         }

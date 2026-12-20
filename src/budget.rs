@@ -1,4 +1,5 @@
-//! Token budgets: a number of tokens a key may use per hour, day, week or calendar month.
+//! Budgets: a number of tokens, or an amount of money, a key may use per hour, day, week or
+//! calendar month.
 //!
 //! Windows are fixed and in UTC: an hourly budget resets on the hour, a daily one at
 //! midnight UTC, a weekly one on Monday at midnight UTC and a monthly one on the first
@@ -20,6 +21,16 @@ pub enum Period {
 }
 
 impl Period {
+    fn parse(p: &str) -> Option<Period> {
+        Some(match p.trim().to_ascii_lowercase().as_str() {
+            "hour" | "h" => Period::Hour,
+            "day" | "d" => Period::Day,
+            "week" | "w" => Period::Week,
+            "month" | "m" => Period::Month,
+            _ => return None,
+        })
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Period::Hour => "hour",
@@ -117,13 +128,7 @@ impl Budget {
             )
         };
         let (n, p) = s.trim().split_once('/').ok_or_else(err)?;
-        let period = match p.trim().to_ascii_lowercase().as_str() {
-            "hour" | "h" => Period::Hour,
-            "day" | "d" => Period::Day,
-            "week" | "w" => Period::Week,
-            "month" | "m" => Period::Month,
-            _ => return Err(err()),
-        };
+        let period = Period::parse(p).ok_or_else(err)?;
         let n = n.trim().to_ascii_lowercase();
         let (digits, mult) = match n.as_bytes().last() {
             Some(b'k') => (&n[..n.len() - 1], 1_000f64),
@@ -143,7 +148,48 @@ impl Budget {
     }
 }
 
-/// Tokens used by one key in the current window, on this instance.
+/// A money budget: an amount of the price currency per period, kept in nanos.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpendBudget {
+    pub nanos: u64,
+    pub period: Period,
+}
+
+impl fmt::Display for SpendBudget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}/{}",
+            crate::pricing::money(self.nanos),
+            self.period.as_str()
+        )
+    }
+}
+
+impl SpendBudget {
+    /// Marker for `spend=none`: no money budget for this key, whatever the default.
+    pub const NONE: SpendBudget = SpendBudget {
+        nanos: 0,
+        period: Period::Day,
+    };
+
+    /// Parses `AMOUNT/period`: `20/month`, `0.50/day`, `1000/week`.
+    pub fn parse(s: &str) -> Result<SpendBudget, String> {
+        let err = || {
+            format!(
+                "invalid spend budget {s:?}: expected AMOUNT/hour, /day, /week or /month, for example 20/month"
+            )
+        };
+        let (n, p) = s.trim().split_once('/').ok_or_else(err)?;
+        let period = Period::parse(p).ok_or_else(err)?;
+        let nanos = crate::pricing::parse_decimal(n, 9)
+            .filter(|v| (1..=1_000_000_000_000_000_000).contains(v))
+            .ok_or_else(err)?;
+        Ok(SpendBudget { nanos, period })
+    }
+}
+
+/// Tokens (or nanos) used by one key in the current window, on this instance.
 #[derive(Default)]
 pub struct LocalUsage {
     window: AtomicU64,
@@ -218,6 +264,21 @@ mod tests {
         assert_eq!(Budget::parse("50k/hour").unwrap().period, Period::Hour);
         for bad in ["", "100", "0/day", "-5/day", "x/day", "10/year", "1e30/day"] {
             assert!(Budget::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_spend_budgets() {
+        let b = SpendBudget::parse("20/month").unwrap();
+        assert_eq!(b.nanos, 20_000_000_000);
+        assert_eq!(b.period, Period::Month);
+        assert_eq!(SpendBudget::parse("0.5/day").unwrap().nanos, 500_000_000);
+        assert_eq!(
+            SpendBudget::parse("0.5/day").unwrap().to_string(),
+            "0.5/day"
+        );
+        for bad in ["", "20", "0/day", "-1/day", "1e3/day", "5/year", "$5/day"] {
+            assert!(SpendBudget::parse(bad).is_err(), "{bad}");
         }
     }
 

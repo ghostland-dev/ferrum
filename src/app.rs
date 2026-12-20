@@ -36,6 +36,7 @@ use crate::{
     keys::{KeyEntry, KeyStore, Registry, Role},
     limits::{BudgetState, Decision, Limits},
     metrics::{self, json_escape, label, Metrics},
+    pricing::{money, Prices},
     proxy, telemetry,
 };
 
@@ -48,6 +49,8 @@ pub struct Shared {
     pub limits: Arc<Limits>,
     pub metrics: Arc<Metrics>,
     pub cache: Option<Cache>,
+    /// The price table, reloaded live from `MODEL_PRICES_FILE`.
+    pub prices: ArcSwap<Prices>,
     pub draining: AtomicBool,
     pub instance: String,
     headers: Vec<(HeaderName, HeaderValue)>,
@@ -87,6 +90,7 @@ impl Shared {
         registry: Registry,
         limits: Arc<Limits>,
         metrics: Arc<Metrics>,
+        prices: Prices,
         instance: String,
     ) -> Self {
         let mut headers = vec![
@@ -125,6 +129,7 @@ impl Shared {
             limits,
             metrics,
             cache,
+            prices: ArcSwap::from_pointee(prices),
             draining: AtomicBool::new(false),
             instance,
             headers,
@@ -398,6 +403,34 @@ async fn auth_api(State(s): State<AppState>, mut req: Request, next: Next) -> Re
             return r;
         }
     }
+    if let Some(k) = &caller {
+        match s.limits.spend_budget(k).await {
+            Err(()) => return plain(StatusCode::SERVICE_UNAVAILABLE, "rate limiter unavailable"),
+            Ok(Some(b)) if b.exceeded() => {
+                k.stats.spend_exceeded.fetch_add(1, Relaxed);
+                s.metrics.rate_limited.inc();
+                let mut r = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [
+                        (header::CONTENT_TYPE, "application/json".to_string()),
+                        (header::RETRY_AFTER, b.window.seconds_left(crate::budget::now()).to_string()),
+                        (HeaderName::from_static("x-ratelimit-scope"), "spend".into()),
+                    ],
+                    format!(
+                        r#"{{"error":{{"message":"spend budget of this API key used up: {} {cur} spent, {} {cur} allowed per {}","type":"insufficient_quota","code":"spend_budget_exceeded"}}}}"#,
+                        money(b.used),
+                        money(b.limit),
+                        b.window.period.as_str(),
+                        cur = s.cfg.currency,
+                    ),
+                )
+                    .into_response();
+                r.extensions_mut().insert(LogKey(k.name.clone()));
+                return r;
+            }
+            Ok(_) => {}
+        }
+    }
     let ip = req
         .extensions()
         .get::<ClientIp>()
@@ -488,7 +521,7 @@ async fn ready(State(s): State<AppState>) -> Response {
     }
     for b in s.pool.all().iter() {
         if s.client
-            .get(&b.url)
+            .get(&b.base)
             .timeout(s.cfg.health_timeout)
             .send()
             .await
@@ -516,7 +549,7 @@ async fn stats(State(s): State<AppState>) -> Response {
         .iter()
         .map(|b| {
             format!(
-                r#"{{"url":"{}","up":{},"active":{},"requests":{},"errors":{},"ttfb_p50":{},"ttfb_p95":{},"prompt_tokens":{},"completion_tokens":{}}}"#,
+                r#"{{"url":"{}","up":{},"active":{},"requests":{},"errors":{},"ttfb_p50":{},"ttfb_p95":{},"prompt_tokens":{},"completion_tokens":{},"provider":"{}"}}"#,
                 json_escape(&b.url),
                 s.pool.is_up(b),
                 b.active.load(Relaxed).max(0),
@@ -526,6 +559,7 @@ async fn stats(State(s): State<AppState>) -> Response {
                 fmt_q(b.ttfb.quantile(0.95)),
                 b.tokens.prompt.get(),
                 b.tokens.completion.get(),
+                b.provider.as_str(),
             )
         })
         .collect();
@@ -535,13 +569,15 @@ async fn stats(State(s): State<AppState>) -> Response {
         .iter()
         .map(|(n, st)| {
             format!(
-                r#"{{"name":"{}","requests":{},"rate_limited":{},"budget_exceeded":{},"prompt_tokens":{},"completion_tokens":{}}}"#,
+                r#"{{"name":"{}","requests":{},"rate_limited":{},"budget_exceeded":{},"prompt_tokens":{},"completion_tokens":{},"spend":{},"spend_exceeded":{}}}"#,
                 json_escape(n),
                 st.requests.load(Relaxed),
                 st.rate_limited.load(Relaxed),
                 st.budget_exceeded.load(Relaxed),
                 st.prompt_tokens.load(Relaxed),
-                st.completion_tokens.load(Relaxed)
+                st.completion_tokens.load(Relaxed),
+                money(st.spend.load(Relaxed)),
+                st.spend_exceeded.load(Relaxed)
             )
         })
         .collect();
@@ -550,11 +586,12 @@ async fn stats(State(s): State<AppState>) -> Response {
         .iter()
         .map(|g| {
             format!(
-                r#"{{"name":"{}","requests":{},"prompt_tokens":{},"completion_tokens":{},"backends":[{}]}}"#,
+                r#"{{"name":"{}","requests":{},"prompt_tokens":{},"completion_tokens":{},"spend":{},"backends":[{}]}}"#,
                 json_escape(&g.name),
                 g.stats.requests.get(),
                 g.stats.tokens.prompt.get(),
                 g.stats.tokens.completion.get(),
+                money(g.stats.spend.get()),
                 g.backends
                     .iter()
                     .map(|b| format!("\"{}\"", json_escape(&b.url)))
@@ -563,14 +600,15 @@ async fn stats(State(s): State<AppState>) -> Response {
             )
         })
         .collect();
-    let (prompt, completion) = groups.iter().fold((0, 0), |(p, c), g| {
+    let (prompt, completion, spend) = groups.iter().fold((0, 0, 0), |(p, c, m), g| {
         (
             p + g.stats.tokens.prompt.get(),
             c + g.stats.tokens.completion.get(),
+            m + g.stats.spend.get(),
         )
     });
     let body = format!(
-        r#"{{"version":"{}","instance":"{}","uptime_secs":{},"draining":{},"requests":{},"in_flight":{},"active_streams":{},"proxied":{},"upstream_errors":{},"failovers":{},"rate_limited":{},"unauthorized":{},"cache_hits":{},"cache_misses":{},"shared_limits":{},"tracing":{},"prompt_tokens":{},"completion_tokens":{},"backends":[{}],"routes":[{}],"keys":[{}]}}"#,
+        r#"{{"version":"{}","instance":"{}","uptime_secs":{},"draining":{},"requests":{},"in_flight":{},"active_streams":{},"proxied":{},"upstream_errors":{},"failovers":{},"rate_limited":{},"unauthorized":{},"cache_hits":{},"cache_misses":{},"shared_limits":{},"tracing":{},"prompt_tokens":{},"completion_tokens":{},"spend":{},"currency":"{}","unpriced":{},"backends":[{}],"routes":[{}],"keys":[{}]}}"#,
         env!("CARGO_PKG_VERSION"),
         s.instance,
         m.now_ms() / 1000,
@@ -589,6 +627,9 @@ async fn stats(State(s): State<AppState>) -> Response {
         s.cfg.otel_endpoint.is_some(),
         prompt,
         completion,
+        money(spend),
+        s.cfg.currency,
+        m.unpriced.get(),
         backends.join(","),
         routes.join(","),
         keys.join(",")
@@ -621,13 +662,33 @@ async fn usage(State(s): State<AppState>) -> Response {
         .enumerate()
         .map(|(i, k)| {
             let window = k.budget.map(|b| b.period.window(now));
-            let (prompt, completion, used) = match &cluster {
-                Some(c) => (c[i].prompt, c[i].completion, c[i].window_used),
+            let spend_window = k.spend_budget.map(|b| b.period.window(now));
+            let (prompt, completion, used, spend, spend_used) = match &cluster {
+                Some(c) => (
+                    c[i].prompt,
+                    c[i].completion,
+                    c[i].window_used,
+                    c[i].spend,
+                    c[i].spend_window_used,
+                ),
                 None => (
                     k.stats.prompt_tokens.load(Relaxed),
                     k.stats.completion_tokens.load(Relaxed),
                     window.map(|w| k.stats.budget_used.get(&w)),
+                    k.stats.spend.load(Relaxed),
+                    spend_window.map(|w| k.stats.spend_used.get(&w)),
                 ),
+            };
+            let spend_budget = match (k.spend_budget, spend_window, spend_used) {
+                (Some(b), Some(w), Some(used)) => format!(
+                    r#"{{"amount":{},"period":"{}","used":{},"remaining":{},"resets_at":{}}}"#,
+                    money(b.nanos),
+                    b.period.as_str(),
+                    money(used),
+                    money(b.nanos.saturating_sub(used)),
+                    w.end
+                ),
+                _ => "null".into(),
             };
             let budget = match (k.budget, window, used) {
                 (Some(b), Some(w), Some(used)) => format!(
@@ -641,11 +702,13 @@ async fn usage(State(s): State<AppState>) -> Response {
                 _ => "null".into(),
             };
             format!(
-                r#"{{"name":"{}","prompt_tokens":{},"completion_tokens":{},"budget":{}}}"#,
+                r#"{{"name":"{}","prompt_tokens":{},"completion_tokens":{},"spend":{},"budget":{},"spend_budget":{}}}"#,
                 json_escape(&k.name),
                 prompt,
                 completion,
-                budget
+                money(spend),
+                budget,
+                spend_budget
             )
         })
         .collect();
@@ -655,12 +718,13 @@ async fn usage(State(s): State<AppState>) -> Response {
             (header::CACHE_CONTROL, "no-store"),
         ],
         format!(
-            r#"{{"scope":"{}","keys":[{}]}}"#,
+            r#"{{"scope":"{}","currency":"{}","keys":[{}]}}"#,
             if cluster.is_some() {
                 "cluster"
             } else {
                 "instance"
             },
+            s.cfg.currency,
             rows.join(",")
         ),
     )
@@ -976,6 +1040,56 @@ async fn prometheus(State(s): State<AppState>) -> Response {
             "ferrum_key_rate_limited_total{{key=\"{}\"}} {}",
             label(n),
             st.rate_limited.load(Relaxed)
+        );
+    }
+    let cur = label(&s.cfg.currency);
+    metrics::header(
+        &mut o,
+        "ferrum_key_spend_total",
+        "Money spent per API key name, from MODEL_PRICES, in the price currency",
+        "counter",
+    );
+    for (n, st) in &keys {
+        let _ = writeln!(
+            o,
+            "ferrum_key_spend_total{{key=\"{}\",currency=\"{cur}\"}} {}",
+            label(n),
+            money(st.spend.load(Relaxed))
+        );
+    }
+    metrics::header(
+        &mut o,
+        "ferrum_route_spend_total",
+        "Money spent per model route, from MODEL_PRICES, in the price currency",
+        "counter",
+    );
+    for g in &groups {
+        let _ = writeln!(
+            o,
+            "ferrum_route_spend_total{{route=\"{}\",currency=\"{cur}\"}} {}",
+            label(&g.name),
+            money(g.stats.spend.get())
+        );
+    }
+    metrics::single(
+        &mut o,
+        "ferrum_unpriced_responses_total",
+        "Responses with token usage whose model has no price in MODEL_PRICES",
+        "counter",
+        m.unpriced.get(),
+    );
+    metrics::header(
+        &mut o,
+        "ferrum_key_spend_budget_exceeded_total",
+        "Requests rejected because the key's spend budget was used up",
+        "counter",
+    );
+    for (n, st) in &keys {
+        let _ = writeln!(
+            o,
+            "ferrum_key_spend_budget_exceeded_total{{key=\"{}\"}} {}",
+            label(n),
+            st.spend_exceeded.load(Relaxed)
         );
     }
     metrics::header(
