@@ -23,7 +23,8 @@ A fresh Ferrum with no configuration is closed:
 | Stolen keys file or config | The keys file accepts `sha256:` digests, so it can hold no secret at all. `ferrum hash-key` reads from standard input, keeping keys out of shell history. |
 | Monitoring credential reused for the API | `ADMIN_KEYS` are separate: admin keys can read metrics but get `403` on `/v1/*`, user keys get `403` on metrics. |
 | One client starving the others | Per-key quotas (`rpm`), per-IP rate limit and per-key token budgets (`tokens=`), shared across the cluster with Redis. |
-| Runaway cost from one key | Token budgets refuse a key with `429` once it has used N tokens in an hour, day, week or month. The request that crosses the budget still completes, so set budgets with some margin. |
+| Runaway cost from one key | Token budgets refuse a key with `429` once it has used N tokens in an hour, day, week or month, and spend budgets (`spend=`) once it has spent an amount of money at your prices. The request that crosses the budget still completes, so set budgets with some margin. |
+| Cloud provider keys | `ANTHROPIC_API_KEY` and `GEMINI_API_KEY` are sent only to backends with the matching `anthropic+` or `gemini+` prefix, never to clients, and never logged. Keep them in a secret, and give them a spending limit at the provider as a second line of defence. |
 | Application-level DoS | Concurrency cap with immediate `503`, body size limit, timeouts on headers and on silent backends, unauthenticated requests rejected before rate limiting so they can't consume real users' quotas. |
 | Client credentials leaking to backends | Header allow-list: the client's `Authorization`, `x-api-key` and cookies are never forwarded. A separate `UPSTREAM_API_KEY` can be sent instead. |
 | Response cache leaking data between tenants | Cache entries are scoped per key name; only `200` non-streamed answers are stored; off by default. |
@@ -52,11 +53,13 @@ Be clear about these before relying on Ferrum alone:
 * **No WAF.** Use your cloud provider's or a dedicated one if you need request filtering.
 * **No encryption at rest.** Ferrum stores nothing on disk, except the ACME cache when automatic certificates are on.
   Certificates kept in Redis are not encrypted either.
+* **Spend is an estimate.** It uses the prices you configure; it is not read from the provider's bill, and discounts
+  such as cached input are not applied. Compare with your invoices and keep a limit at the provider too.
 * **Token budgets are not exact.** Usage is known only when a response ends, so concurrent requests and the request
   that crosses the limit can go over it. They protect against runaway use, not as exact billing.
 * **Rate limit windows are approximate.** Redis windows are fixed, so a client can briefly reach up to twice the limit
   across a window boundary.
-* **No independent security audit** has been done yet. The code is small (about 6,400 lines of Rust, tests included) and open to review.
+* **No independent security audit** has been done yet. The code is small (about 8,700 lines of Rust, tests included) and open to review.
 
 ## Production checklist
 

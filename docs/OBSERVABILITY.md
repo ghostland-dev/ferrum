@@ -57,6 +57,10 @@ Prometheus Operator (`serviceMonitor.enabled=true`).
 | `ferrum_backend_prompt_tokens_total`, `ferrum_backend_completion_tokens_total` | counter | `backend` | Tokens processed by the backend. |
 | `ferrum_route_requests_total` | counter | `route` | Requests sent to each [model route](CONFIGURATION.md#routing-by-model-name). `default` is `UPSTREAM_URLS`. |
 | `ferrum_route_prompt_tokens_total`, `ferrum_route_completion_tokens_total` | counter | `route` | Tokens per model route. |
+| `ferrum_key_spend_total` | counter | `key`, `currency` | Money spent by the key, from [`MODEL_PRICES`](CONFIGURATION.md#spend), as a decimal amount. |
+| `ferrum_route_spend_total` | counter | `route`, `currency` | Money spent per model route. |
+| `ferrum_key_spend_budget_exceeded_total` | counter | `key` | Requests refused because that key's spend budget was used up. |
+| `ferrum_unpriced_responses_total` | counter | | Answers with token usage whose model has no price in `MODEL_PRICES`. Should stay at zero. |
 
 Histogram buckets go from 5 ms to 300 s, which covers both static files and long generations.
 
@@ -71,6 +75,19 @@ nothing is counted. Three formats are recognised:
 | OpenAI | `usage.prompt_tokens`, `usage.completion_tokens` | vLLM, TGI, llama.cpp server, LocalAI, Ollama `/v1`, OpenAI |
 | Ollama native | `prompt_eval_count`, `eval_count` | Ollama `/api/chat`, `/api/generate` |
 | Anthropic style | `input_tokens`, `output_tokens` | Servers that follow that format |
+
+For [Anthropic and Gemini backends](CONFIGURATION.md#anthropic-and-gemini-backends) the translator reads the usage
+itself, streamed or not, whatever the client asked for: Anthropic's `input_tokens` plus prompt-cache tokens, and
+Gemini's `promptTokenCount`, `candidatesTokenCount` and thinking tokens.
+
+### Spend
+
+With [`MODEL_PRICES`](CONFIGURATION.md#spend), each counted answer is also priced: prompt tokens × input price plus
+completion tokens × output price, for the `model` of the request. The cost is added to the key and the route, to the
+key's spend budget window and, with `REDIS_URL`, to the cluster totals in Redis, at the same moment as the tokens and
+with the same limits (nothing for cached answers or streams cut before their end). Upstream discounts such as cached
+input or batch prices are not applied, so treat the numbers as list-price estimates and compare them with your
+provider's invoice.
 
 Points to know:
 
@@ -111,6 +128,13 @@ sum by (key) (increase(ferrum_key_prompt_tokens_total[30d]) + increase(ferrum_ke
 
 # Generated tokens per second per model route
 sum by (route) (rate(ferrum_route_completion_tokens_total[5m]))
+
+# Spend per key over the last 30 days, and per route today
+sum by (key, currency) (increase(ferrum_key_spend_total[30d]))
+sum by (route, currency) (increase(ferrum_route_spend_total[1d]))
+
+# Answers that could not be priced (a model is missing from MODEL_PRICES)
+sum(increase(ferrum_unpriced_responses_total[1h]))
 ```
 
 ### Suggested alerts
@@ -128,12 +152,13 @@ Ready-made rules are in [`deploy/prometheus/alerts.yml`](../deploy/prometheus/al
 | `FerrumRedisErrors` | Redis errors keep happening for 5 minutes |
 | `FerrumConfigReloadFailed` | a keys, backend, routes or certificate file was refused |
 | `FerrumConcurrencySaturated` | in-flight requests stay above 90% of `MAX_CONCURRENCY` |
+| `FerrumUnpricedResponses` | answers were not priced in the last 30 minutes (a model is missing from `MODEL_PRICES`) |
 
 ## Stats endpoint and dashboard
 
 `GET /_ferrum/stats` returns the same information as JSON (see the [API reference](API.md#_ferrumstats)). The dashboard
 at `/_ferrum` polls it every 2 seconds and shows request counters, active streams, cache hits, each backend with its
-state, active requests, errors, p95 time to first byte and tokens, each model route, and the traffic and tokens of
+state, active requests, errors, p95 time to first byte, tokens and spend, each model route, and the traffic, tokens, spend and budgets of
 each API key. Paste an admin key to
 open it. The key stays in the browser tab only.
 
@@ -221,7 +246,8 @@ Behaviour worth knowing:
 * Sampling uses `OTEL_TRACES_SAMPLER_ARG` for new traces and follows the parent's decision otherwise.
 * The spans follow the OpenTelemetry HTTP and GenAI conventions where they apply (`http.request.method`,
   `http.response.status_code`, `server.address`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`,
-  `gen_ai.usage.output_tokens`). Ferrum-specific attributes start with `ferrum.`.
+  `gen_ai.usage.output_tokens`). Ferrum-specific attributes start with `ferrum.`: `ferrum.route`, `ferrum.attempt`,
+`ferrum.provider` (`openai`, `anthropic` or `gemini`) and `ferrum.cost` (the answer's price, when known).
 
 ## OpenTelemetry metrics
 
@@ -239,7 +265,8 @@ either way. The last values are flushed on shutdown.
 | `ferrum.backend.requests`, `ferrum.backend.errors` | counter | `server.address` |
 | `ferrum.backend.tokens` | counter | `server.address`, `gen_ai.token.type` (`input` or `output`) |
 | `ferrum.route.requests`, `ferrum.route.tokens` | counter | `ferrum.route`, and `gen_ai.token.type` for tokens |
-| `ferrum.key.requests`, `ferrum.key.rate_limited`, `ferrum.key.budget_exceeded`, `ferrum.key.tokens` | counter | `ferrum.key`, and `gen_ai.token.type` for tokens |
+| `ferrum.key.requests`, `ferrum.key.rate_limited`, `ferrum.key.budget_exceeded`, `ferrum.key.spend_budget_exceeded`, `ferrum.key.tokens` | counter | `ferrum.key`, and `gen_ai.token.type` for tokens |
+| `ferrum.key.spend`, `ferrum.route.spend` | counter (float), unit = `PRICE_CURRENCY` | `ferrum.key` or `ferrum.route` |
 
 Every instrument carries the resource attributes `service.name`, `service.version` and `service.instance.id`, so
 instances of a cluster stay apart. Counters are cumulative.

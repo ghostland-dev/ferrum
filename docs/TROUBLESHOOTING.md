@@ -60,6 +60,8 @@ Check the `x-ratelimit-scope` header:
 * `tokens`: the key's token budget (`tokens=` in the keys file, or `KEY_TOKEN_BUDGET`) is used up until the end of the
   window; `Retry-After` gives the seconds left. `GET /_ferrum/usage` with an admin key shows each key's use. To give a key
   more, raise its budget in the keys file (applied on reload); usage already counted stays.
+* `spend`: the key's spend budget (`spend=` in the keys file, or `KEY_SPEND_BUDGET`) is used up until the end of the
+  window. `/_ferrum/usage` shows what each key spent; raise the budget in the keys file to give it more.
 
 Behind a proxy without `TRUST_PROXY=true`, every request seems to come from the proxy and all clients share one IP
 limit. Set `TRUST_PROXY=true` **only** if Ferrum can be reached solely through that proxy.
@@ -109,6 +111,25 @@ Names are compared exactly, including case and tags: `llama3` doesn't match `lla
 
 `MODEL_ROUTES_STRICT=true` and no route matches the requested model. Add a route, fix the model name in the client, or
 turn strict mode off so unknown models go to `UPSTREAM_URLS`.
+
+## `400` with `translation_failed`, or `404` with `unsupported_endpoint`
+
+The route has Anthropic or Gemini backends (`anthropic+` or `gemini+` URLs).
+
+* `translation_failed`: the request couldn't be translated: no `messages`, invalid JSON, an audio or file content
+  part, an `https:` image URL for Gemini (send a `data:` URL), or a `tool` message that answers no earlier tool call.
+  The message says which.
+* `unsupported_endpoint`: only `/v1/chat/completions` is translated. Send embeddings, `/v1/models` and the like to a
+  route with an OpenAI-compatible backend, or add one to the route.
+* `401` or `403` from the provider (with its message in the OpenAI error shape): check `ANTHROPIC_API_KEY` or
+  `GEMINI_API_KEY`. `ferrum --check-config` warns when a prefixed backend has no key.
+
+## Spend stays at zero, or `ferrum_unpriced_responses_total` grows
+
+* Spend needs `MODEL_PRICES` or `MODEL_PRICES_FILE`, and token usage (see below): no tokens, no cost.
+* The price is looked up with the `model` field of the request. If the counter of unpriced answers grows, a model is
+  missing: add a line for it (a prefix such as `claude-*` covers versions), or `name 0 0` for free local models.
+* Cache hits cost nothing, and spend is in each instance's memory unless `REDIS_URL` is set.
 
 ## Token counters stay at zero
 

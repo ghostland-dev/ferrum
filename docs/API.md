@@ -42,7 +42,8 @@ POST /v1/chat/completions?x=1  →  POST {backend}/v1/chat/completions?x=1
 ```
 
 This works with any backend that speaks an OpenAI-style API: Ollama, vLLM, llama.cpp server, TGI, LocalAI,
-LM Studio, SGLang and others.
+LM Studio, SGLang and others. Backends written `anthropic+https://…` or `gemini+https://…` receive
+`/v1/chat/completions` translated to their own API instead; see [Translated backends](#translated-backends).
 
 ### Processing order
 
@@ -52,19 +53,22 @@ LM Studio, SGLang and others.
 4. **Per-key quota**, if the key has one: `429` with `Retry-After: 60` and `x-ratelimit-scope: key`.
 5. **Token budget**, if the key has one and has used it up in the current window: `429` with `Retry-After` set to the
    seconds left in the window and `x-ratelimit-scope: tokens`.
-6. **Per-IP rate limit**: `429` with `Retry-After: 1` and `x-ratelimit-scope: ip`.
-7. **Body** read into memory, up to `MAX_BODY_BYTES`, so it can be replayed on failover.
-8. **Model route** chosen from the `model` field of a JSON `POST` body when [model routes](CONFIGURATION.md#routing-by-model-name)
+6. **Spend budget**, if the key has one and has spent it in the current window: `429` with `Retry-After` set to the
+   seconds left in the window and `x-ratelimit-scope: spend`.
+7. **Per-IP rate limit**: `429` with `Retry-After: 1` and `x-ratelimit-scope: ip`.
+8. **Body** read into memory, up to `MAX_BODY_BYTES`, so it can be replayed on failover.
+9. **Model route** chosen from the `model` field of a JSON `POST` body when [model routes](CONFIGURATION.md#routing-by-model-name)
    are set. In strict mode, an unknown model gets `404` here.
-9. **Cache** lookup when `CACHE_TTL_SECS` is set.
-10. **Backend selection and failover** inside the route (see [Architecture](ARCHITECTURE.md#life-of-an-ai-request)).
-11. **Streaming** of the response, and token counting at its end.
+10. **Cache** lookup when `CACHE_TTL_SECS` is set.
+11. **Translation** of the request for the route's Anthropic and Gemini backends, if any.
+12. **Backend selection and failover** inside the route (see [Architecture](ARCHITECTURE.md#life-of-an-ai-request)).
+13. **Streaming** of the response (translated back for Anthropic and Gemini), then token counting and spend at its end.
 
 ### What is forwarded
 
 | Direction | Forwarded | Never forwarded |
 |---|---|---|
-| Client to backend | method, path, query, body, `Content-Type`, `Accept`, `x-request-id`, `Authorization: Bearer $UPSTREAM_API_KEY` when set, `traceparent` (Ferrum's own span) when tracing is on | the client's `Authorization` and `x-api-key`, cookies, `X-Forwarded-*`, every other header |
+| Client to backend | method, path, query, body, `Content-Type`, `Accept`, `x-request-id`, `Authorization: Bearer $UPSTREAM_API_KEY` when set, `traceparent` (Ferrum's own span) when tracing is on. Translated backends get the translated body and their provider key instead | the client's `Authorization` and `x-api-key`, cookies, `X-Forwarded-*`, every other header |
 | Backend to client | status code, body (streamed), `Content-Type`, `Cache-Control` | every other header |
 
 Ferrum adds `x-accel-buffering: no` so nginx and similar proxies don't buffer the response, and
@@ -86,11 +90,14 @@ before this request; its own tokens are counted when its response ends.
 | any | the backend's own answer, passed through | backend body |
 | `401` | missing or unknown key | `unauthorized` |
 | `403` | key with the wrong role | `forbidden: …` |
+| `400` | the request can't be translated for the route's Anthropic or Gemini backends | OpenAI-style JSON error, code `translation_failed` |
 | `404` | `MODEL_ROUTES_STRICT=true` and no route matches the requested model | OpenAI-style JSON error, code `model_not_found` |
+| `404` | an endpoint other than `/v1/chat/completions` on a route with only Anthropic or Gemini backends | OpenAI-style JSON error, code `unsupported_endpoint` |
 | `408` | no response headers within `REQUEST_TIMEOUT_SECS` | empty |
 | `413` | body larger than `MAX_BODY_BYTES` | `payload too large` or `length limit exceeded` |
 | `429` | per-key quota or per-IP limit (see `x-ratelimit-scope`) | `rate limited…` |
 | `429` | token budget of the key used up (`x-ratelimit-scope: tokens`) | OpenAI-style JSON error, code `token_budget_exceeded` |
+| `429` | spend budget of the key used up (`x-ratelimit-scope: spend`) | OpenAI-style JSON error, code `spend_budget_exceeded` |
 | `502` | no backend could be reached | `upstream unavailable` |
 | `502`, `503`, `504` | returned by the **last** backend tried | backend body |
 | `503` | `MAX_CONCURRENCY` reached, or Redis down with `REDIS_FAIL_OPEN=false` | empty or `rate limiter unavailable` |
@@ -114,6 +121,29 @@ because the client already received part of the answer. Ferrum never cuts a stre
 
 OpenAI SDKs treat it like their own token limit and retry after `Retry-After`, which can be long; set a retry limit in
 your client if waiting until the next window is not wanted.
+
+### Spend budget used up
+
+```json
+{"error":{"message":"spend budget of this API key used up: 20.0132 USD spent, 20 USD allowed per month","type":"insufficient_quota","code":"spend_budget_exceeded"}}
+```
+
+The type is OpenAI's `insufficient_quota`, which SDKs report as a quota error instead of retrying.
+
+### Translated backends
+
+For a backend written `anthropic+https://api.anthropic.com` or `gemini+https://generativelanguage.googleapis.com`,
+`POST /v1/chat/completions` is translated:
+
+| | Anthropic | Gemini |
+|---|---|---|
+| Request sent to | `POST /v1/messages` | `POST /v1beta/models/{model}:generateContent`, or `:streamGenerateContent?alt=sse` |
+| Credentials | `x-api-key: $ANTHROPIC_API_KEY`, `anthropic-version: 2023-06-01` | `x-goog-api-key: $GEMINI_API_KEY` |
+| Answer | `chat.completion`, or `chat.completion.chunk` events and `data: [DONE]` | same |
+| Errors | provider status, OpenAI error shape | same |
+
+The client sends and receives the OpenAI format only. The full list of translated fields is in
+[Configuration](CONFIGURATION.md#anthropic-and-gemini-backends). Other endpoints skip these backends.
 
 ### Unknown model in strict mode
 
@@ -177,18 +207,22 @@ The same data as JSON, sent with `Cache-Control: no-store`:
   "tracing": true,
   "prompt_tokens": 182340,
   "completion_tokens": 51022,
+  "spend": 4.21734,
+  "currency": "USD",
+  "unpriced": 0,
   "backends": [
     { "url": "http://gpu1:8000", "up": false, "active": 0, "requests": 410, "errors": 3, "ttfb_p50": 0.25, "ttfb_p95": 1,
-      "prompt_tokens": 90120, "completion_tokens": 24800 },
+      "prompt_tokens": 90120, "completion_tokens": 24800, "provider": "openai" },
     { "url": "http://gpu2:8000", "up": true, "active": 5, "requests": 470, "errors": 0, "ttfb_p50": 0.25, "ttfb_p95": 0.5,
-      "prompt_tokens": 92220, "completion_tokens": 26222 }
+      "prompt_tokens": 92220, "completion_tokens": 26222, "provider": "openai" }
   ],
   "routes": [
-    { "name": "default", "requests": 880, "prompt_tokens": 182340, "completion_tokens": 51022,
+    { "name": "default", "requests": 880, "prompt_tokens": 182340, "completion_tokens": 51022, "spend": 4.21734,
       "backends": ["http://gpu1:8000", "http://gpu2:8000"] }
   ],
   "keys": [
-    { "name": "alice", "requests": 300, "rate_limited": 2, "budget_exceeded": 0, "prompt_tokens": 61200, "completion_tokens": 17400 }
+    { "name": "alice", "requests": 300, "rate_limited": 2, "budget_exceeded": 0, "prompt_tokens": 61200, "completion_tokens": 17400,
+      "spend": 1.0446, "spend_exceeded": 0 }
   ]
 }
 ```
@@ -196,11 +230,13 @@ The same data as JSON, sent with `Cache-Control: no-store`:
 `ttfb_p50` and `ttfb_p95` are seconds until the backend's response headers, rounded up to the histogram bucket.
 They are `null` before the first request. `routes` always contains `default` (the `UPSTREAM_URLS` pool) first, then one
 entry per model route. Token counts are those reported by the backends (see
-[Token usage](OBSERVABILITY.md#token-usage)); the top-level totals are the sum over routes.
+[Token usage](OBSERVABILITY.md#token-usage)); the top-level totals are the sum over routes. `spend` is in `currency`,
+from `MODEL_PRICES` (`0` without prices); `unpriced` counts answers whose model has no price. `provider` is `openai`,
+`anthropic` or `gemini`.
 
 ## `/_ferrum/usage`
 
-Token usage per user key, for billing and budgets. Admin keys only, sent with `Cache-Control: no-store`. With
+Token usage and spend per user key, for billing and budgets. Admin keys only, sent with `Cache-Control: no-store`. With
 `REDIS_URL`, the numbers are the totals of the whole cluster since the counters were created in Redis (`"scope": "cluster"`);
 otherwise they are those of this instance since it started (`"scope": "instance"`). If Redis can't be reached, the
 local numbers are returned with `"scope": "instance"`.
@@ -208,16 +244,20 @@ local numbers are returned with `"scope": "instance"`.
 ```json
 {
   "scope": "cluster",
+  "currency": "USD",
   "keys": [
-    { "name": "alice", "prompt_tokens": 1712004, "completion_tokens": 288413,
-      "budget": { "tokens": 2000000, "period": "month", "used": 2000417, "remaining": 0, "resets_at": 1798761600 } },
-    { "name": "ci-pipeline", "prompt_tokens": 51200, "completion_tokens": 9100, "budget": null }
+    { "name": "alice", "prompt_tokens": 1712004, "completion_tokens": 288413, "spend": 9.4625,
+      "budget": { "tokens": 2000000, "period": "month", "used": 2000417, "remaining": 0, "resets_at": 1798761600 },
+      "spend_budget": { "amount": 20, "period": "month", "used": 9.4625, "remaining": 10.5375, "resets_at": 1798761600 } },
+    { "name": "ci-pipeline", "prompt_tokens": 51200, "completion_tokens": 9100, "spend": 0, "budget": null, "spend_budget": null }
   ]
 }
 ```
 
-`used` counts the current window only; `resets_at` is a Unix time in seconds. `prompt_tokens` and `completion_tokens`
-never reset. In Redis they live in `{REDIS_PREFIX}usage:{name}`; delete that key to start over.
+`used` counts the current window only; `resets_at` is a Unix time in seconds. `prompt_tokens`, `completion_tokens` and
+`spend` never reset. Amounts are decimal numbers in `currency`. In Redis the totals live in the hash
+`{REDIS_PREFIX}usage:{name}` (fields `prompt`, `completion`, and `spend` in 10⁻⁹ of the currency); delete that key to
+start over.
 
 ## `/_ferrum`
 
