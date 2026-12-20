@@ -15,21 +15,24 @@
 <header class="nav">
   <div class="wrap nav-inner">
     <a class="brand" href="./" aria-label="Ferrum home"><img src="logo.svg" alt="" width="30" height="30"><span>Ferrum</span><em>docs</em></a>
-    <nav aria-label="Sections">
+    <nav id="site-nav" aria-label="Sections">
       <a href="./#use-cases">Use cases</a>
       <a href="./#failover">Simulator</a>
       <a href="./#configure">Config generator</a>
-      <a href="docs.html" class="active">Documentation</a>
+      <a href="docs.html" class="active" aria-current="page">Documentation</a>
+      <a href="about.html">About</a>
     </nav>
     <div class="nav-actions">
       <button id="theme" class="icon-btn" type="button" aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
       <a class="btn small" href="https://github.com/ghostland-dev/ferrum">GitHub</a>
+      <button id="menu" class="icon-btn menu-btn" type="button" aria-label="Open the menu" aria-expanded="false" aria-controls="site-nav">☰</button>
     </div>
   </div>
 </header>
 
 <div class="wrap docs-layout">
   <aside class="docs-side">
+    <button id="docs-menu" class="docs-menu" type="button" aria-expanded="false" aria-controls="doc-nav">Contents <span aria-hidden="true">▾</span></button>
     <input id="doc-search" type="search" placeholder="Search the docs…" aria-label="Search the documentation">
     <ol id="doc-results" class="doc-results" hidden></ol>
     <nav id="doc-nav" aria-label="Documents"></nav>
@@ -47,10 +50,11 @@
 <footer class="foot">
   <div class="wrap foot-inner">
     <div class="brand"><img src="logo.svg" alt="" width="24" height="24"><span>Ferrum</span></div>
-    <p>Released under the MIT license. <a href="https://github.com/ghostland-dev/ferrum">Source on GitHub</a></p>
+    <p>Released under the MIT license. <a href="https://github.com/ghostland-dev/ferrum">Source on GitHub</a> · Made by <a href="about.html">Ismail Mouyahada</a></p>
   </div>
 </footer>
 
+<script src="nav.js"></script>
 <script src="docs.js"></script>
 </body>
 </html>
