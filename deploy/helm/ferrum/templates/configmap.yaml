@@ -12,3 +12,7 @@ data:
     {{- range .Values.modelRoutes }}
     {{ .pattern }} {{ join "," .backends }}
     {{- end }}
+  prices.txt: |
+    {{- range .Values.modelPrices }}
+    {{ .pattern }} {{ .input }} {{ .output }}
+    {{- end }}

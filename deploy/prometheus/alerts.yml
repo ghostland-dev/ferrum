@@ -68,3 +68,9 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "{{ $labels.instance }} is close to MAX_CONCURRENCY (adjust 1024 if you changed it)"
+
+      - alert: FerrumUnpricedResponses
+        expr: increase(ferrum_unpriced_responses_total[30m]) > 0
+        labels: { severity: info }
+        annotations:
+          summary: "Answers on {{ $labels.instance }} have no price: a model is missing from MODEL_PRICES, so spend and spend budgets undercount"

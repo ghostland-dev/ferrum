@@ -37,6 +37,7 @@ spec:
           env:
             - { name: UPSTREAM_URLS_FILE, value: /etc/ferrum/backends/backends.txt }
             - { name: MODEL_ROUTES_FILE, value: /etc/ferrum/backends/routes.txt }
+            - { name: MODEL_PRICES_FILE, value: /etc/ferrum/backends/prices.txt }
             - { name: API_KEYS_FILE, value: /etc/ferrum/keys/keys }
             - { name: DRAIN_SECS, value: {{ .Values.drain.drainSeconds | quote }} }
             - { name: SHUTDOWN_TIMEOUT_SECS, value: {{ .Values.drain.shutdownTimeoutSeconds | quote }} }
@@ -44,6 +45,10 @@ spec:
               valueFrom: { secretKeyRef: { name: {{ include "ferrum.secretName" . }}, key: admin-keys, optional: true } }
             - name: REDIS_URL
               valueFrom: { secretKeyRef: { name: {{ include "ferrum.secretName" . }}, key: redis-url, optional: true } }
+            - name: ANTHROPIC_API_KEY
+              valueFrom: { secretKeyRef: { name: {{ include "ferrum.secretName" . }}, key: anthropic-api-key, optional: true } }
+            - name: GEMINI_API_KEY
+              valueFrom: { secretKeyRef: { name: {{ include "ferrum.secretName" . }}, key: gemini-api-key, optional: true } }
             {{- range $k, $v := .Values.env }}
             - { name: {{ $k }}, value: {{ $v | quote }} }
             {{- end }}
