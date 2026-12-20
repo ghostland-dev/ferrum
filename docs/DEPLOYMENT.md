@@ -16,10 +16,10 @@ Each [release](https://github.com/ghostland-dev/ferrum/releases) has Linux binar
 linked with musl so they run on any distribution, plus a `SHA256SUMS` file.
 
 ```bash
-curl -LO https://github.com/ghostland-dev/ferrum/releases/download/v0.5.0/ferrum-0.5.0-x86_64-linux.tar.gz
-curl -LO https://github.com/ghostland-dev/ferrum/releases/download/v0.5.0/SHA256SUMS
+curl -LO https://github.com/ghostland-dev/ferrum/releases/download/v0.6.0/ferrum-0.6.0-x86_64-linux.tar.gz
+curl -LO https://github.com/ghostland-dev/ferrum/releases/download/v0.6.0/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing
-tar xzf ferrum-0.5.0-x86_64-linux.tar.gz
+tar xzf ferrum-0.6.0-x86_64-linux.tar.gz
 ./ferrum --version
 ```
 
@@ -31,7 +31,7 @@ docker run -d --name ferrum -p 8080:8080 \
   -e UPSTREAM_URLS=http://host.docker.internal:11434 \
   --add-host host.docker.internal:host-gateway \
   --read-only --cap-drop ALL \
-  ghcr.io/ghostland-dev/ferrum:0.5.0
+  ghcr.io/ghostland-dev/ferrum:0.6.0
 ```
 
 The image is built on distroless (no shell, no package manager), runs as a non-root user, logs in JSON and has a

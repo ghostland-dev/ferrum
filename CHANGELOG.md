@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
 The two features of the comparison table Ferrum lacked: spend tracking in money, and translation between provider
 APIs. No breaking change: both are off until you configure them.
 
@@ -204,7 +206,8 @@ This release makes Ferrum ready to run as a cluster in production. Read **Breaki
 - Static file server with SPA fallback and compression.
 - Streaming AI reverse proxy, Bearer authentication, per-IP rate limiting, security headers.
 
-[Unreleased]: https://github.com/ghostland-dev/ferrum/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/ghostland-dev/ferrum/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/ghostland-dev/ferrum/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/ghostland-dev/ferrum/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ghostland-dev/ferrum/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ghostland-dev/ferrum/compare/v0.2.0...v0.3.0

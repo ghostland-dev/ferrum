@@ -202,7 +202,7 @@ Or with Docker:
 
 ```bash
 docker run -p 8080:8080 -e API_KEYS=$KEY -e UPSTREAM_URLS=http://host.docker.internal:11434 \
-  --add-host host.docker.internal:host-gateway ghcr.io/ghostland-dev/ferrum:0.5.0
+  --add-host host.docker.internal:host-gateway ghcr.io/ghostland-dev/ferrum:0.6.0
 ```
 
 Before deploying, `ferrum --check-config` validates your settings and warns about risky ones.

@@ -53,7 +53,7 @@
   const script = [
     ["c", "# two GPU backends, one of them is down\n"],
     ["p", "$ "], ["t", "UPSTREAM_URLS=http://gpu1:8000,http://gpu2:8000 API_KEYS=$KEY ./ferrum\n", 18],
-    ["g", "INFO Ferrum 0.5.0 listening on http://0.0.0.0:8080 with 2 backend(s), 0 model route(s), 1 key(s)\n\n"],
+    ["g", "INFO Ferrum 0.6.0 listening on http://0.0.0.0:8080 with 2 backend(s), 0 model route(s), 1 key(s)\n\n"],
     ["p", "$ "], ["t", 'curl -N localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" \\\n    -d \'{"model":"llama3","stream":true,"messages":[...]}\'\n', 14],
     ["c", "ERROR backend http://gpu1:8000 unreachable: connection refused\n"],
     ["", 'data: {"delta":"Rust"}\n', 0, 260], ["", 'data: {"delta":" is"}\n', 0, 160], ["", 'data: {"delta":" memory"}\n', 0, 160],
@@ -326,11 +326,11 @@
     { label: "Shell", gen: (v) => changed(v).map((k) => `${k}=${q(v[k])}`).join(" \\\n") + " \\\n./ferrum" },
     { label: "docker run", gen: (v) => {
       const env = changed(v).filter((k) => k !== "BIND" && k !== "PUBLIC_DIR").map((k) => `  -e ${k}=${q(v[k])} \\`);
-      return [`docker run -d --name ferrum -p ${port(v)}:8080 \\`, ...env, `  -v "$PWD/${v.PUBLIC_DIR}:/public:ro" \\`, `  --read-only --cap-drop ALL \\`, `  ghcr.io/ghostland-dev/ferrum:0.5.0`].join("\n");
+      return [`docker run -d --name ferrum -p ${port(v)}:8080 \\`, ...env, `  -v "$PWD/${v.PUBLIC_DIR}:/public:ro" \\`, `  --read-only --cap-drop ALL \\`, `  ghcr.io/ghostland-dev/ferrum:0.6.0`].join("\n");
     } },
     { label: "Compose", gen: (v) => {
       const env = changed(v).filter((k) => k !== "BIND" && k !== "PUBLIC_DIR").map((k) => `      ${k}: "${v[k].replace(/"/g, '\\"')}"`);
-      return ["services:", "  ferrum:", "    image: ghcr.io/ghostland-dev/ferrum:0.5.0", `    ports: ["${port(v)}:8080"]`, "    environment:", ...env, `    volumes: ["./${v.PUBLIC_DIR}:/public:ro"]`, "    read_only: true", "    cap_drop: [ALL]", '    security_opt: ["no-new-privileges:true"]', "    restart: unless-stopped"].join("\n");
+      return ["services:", "  ferrum:", "    image: ghcr.io/ghostland-dev/ferrum:0.6.0", `    ports: ["${port(v)}:8080"]`, "    environment:", ...env, `    volumes: ["./${v.PUBLIC_DIR}:/public:ro"]`, "    read_only: true", "    cap_drop: [ALL]", '    security_opt: ["no-new-privileges:true"]', "    restart: unless-stopped"].join("\n");
     } },
     { label: "systemd", gen: (v) => ["# /etc/ferrum/ferrum.env  (read by deploy/ferrum.service)", ...changed(v, true).filter((k) => k !== "PUBLIC_DIR").map((k) => `${k}=${v[k]}`), ...(v.ACME_DOMAINS ? ["ACME_CACHE_DIR=/var/lib/ferrum/acme", "# and uncomment StateDirectory=ferrum and AmbientCapabilities in the unit"] : []), "", "# then:", "sudo ferrum --check-config && sudo systemctl enable --now ferrum", "# after editing keys or backends:", "sudo systemctl reload ferrum"].join("\n") },
     { label: "Kubernetes", gen: (v) => {
@@ -429,7 +429,7 @@
     { path: "/metrics", method: "GET", access: "admin key", desc: "Prometheus format: histograms, per-backend and per-key series, cache, Redis and reload counters. Needs an admin key once ADMIN_KEYS is set.", curl: 'curl localhost:8080/metrics -H "Authorization: Bearer $ADMIN_KEY"',
       res: "ferrum_requests_total 1042\nferrum_active_streams 5\nferrum_backend_up{backend=\"http://gpu1:8000\"} 0\nferrum_backend_active_requests{backend=\"http://gpu2:8000\"} 5\nferrum_backend_ttfb_seconds_bucket{backend=\"http://gpu2:8000\",le=\"0.5\"} 431\nferrum_key_requests_total{key=\"web-app\"} 300\nferrum_key_completion_tokens_total{key=\"web-app\"} 17400\nferrum_route_requests_total{route=\"llama3*\"} 212", codes: "200, 401, 403 with a user key" },
     { path: "/_ferrum/stats", method: "GET", access: "admin key", desc: "The same data as JSON. The dashboard polls it every 2 seconds.", curl: 'curl localhost:8080/_ferrum/stats -H "Authorization: Bearer $ADMIN_KEY"',
-      res: '{"version":"0.5.0","instance":"a1b2c3","draining":false,\n "requests":1042,"active_streams":5,"failovers":3,\n "shared_limits":true,"tracing":true,"completion_tokens":51022,...\n "backends":[{"url":"http://gpu1:8000","up":false,"active":0,...},\n            {"url":"http://gpu2:8000","up":true,"active":5,"ttfb_p95":0.5}],\n "routes":[{"name":"default","requests":880,...}],\n "keys":[{"name":"web-app","requests":300,"rate_limited":2,"budget_exceeded":0,\n          "prompt_tokens":61200,"completion_tokens":17400}]}', codes: "200, 401, 403 with a user key" },
+      res: '{"version":"0.6.0","instance":"a1b2c3","draining":false,\n "requests":1042,"active_streams":5,"failovers":3,\n "shared_limits":true,"tracing":true,"completion_tokens":51022,...\n "backends":[{"url":"http://gpu1:8000","up":false,"active":0,...},\n            {"url":"http://gpu2:8000","up":true,"active":5,"ttfb_p95":0.5}],\n "routes":[{"name":"default","requests":880,...}],\n "keys":[{"name":"web-app","requests":300,"rate_limited":2,"budget_exceeded":0,\n          "prompt_tokens":61200,"completion_tokens":17400}]}', codes: "200, 401, 403 with a user key" },
     { path: "/_ferrum/usage", method: "GET", access: "admin key", desc: "Tokens used by each user key and the state of its budget. With REDIS_URL, totals for the whole cluster (scope cluster); otherwise this instance since it started.", curl: 'curl localhost:8080/_ferrum/usage -H "Authorization: Bearer $ADMIN_KEY"',
       res: '{"scope":"cluster","keys":[\n {"name":"web-app","prompt_tokens":1712004,"completion_tokens":288413,\n  "budget":{"tokens":2000000,"period":"month","used":2000417,\n            "remaining":0,"resets_at":1798761600}},\n {"name":"ci","prompt_tokens":51200,"completion_tokens":9100,"budget":null}]}', codes: "200, 401, 403 with a user key" },
     { path: "/_ferrum", method: "GET", access: "public", desc: "Built-in dashboard. The page itself contains no data; paste a key in the page to load /_ferrum/stats. The key is kept in sessionStorage only. DASHBOARD=false removes it.", curl: "open http://localhost:8080/_ferrum", res: "HTML page (no inline script, CSP-compatible)", codes: "200" },

@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| 0.5.x | ✅ |
+| 0.6.x | ✅ |
+| 0.5.x | Security fixes until 2027-09-30 |
 | 0.4.x | Security fixes until 2027-06-30 |
 | 0.3.x | Security fixes until 2027-03-31 |
 | < 0.3 | ❌ |
