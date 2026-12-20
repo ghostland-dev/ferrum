@@ -146,6 +146,12 @@ python3 -m http.server -d site 8000     # open http://localhost:8000
 
 `site/docs/` is filled by the Pages workflow at deploy time and is git-ignored.
 
+The workflow runs on every push to `main` that touches `site/`, `docs/`, `CHANGELOG.md` or `CONTRIBUTING.md`, and
+can be started by hand with `gh workflow run pages.yml`. It needs GitHub Pages enabled with **Settings → Pages →
+Source: GitHub Actions**. If the `configure-pages` step fails with `Get Pages site failed … Not Found`, Pages is off
+(this happens when a repository changes visibility, or on a fork). Turn it back on in the settings, or with
+`gh api -X POST repos/OWNER/ferrum/pages -f build_type=workflow`, then start the workflow again.
+
 ## Releasing
 
 1. Update `version` in `Cargo.toml` and in `deploy/helm/ferrum/Chart.yaml`, run `cargo build` so `Cargo.lock` follows.
