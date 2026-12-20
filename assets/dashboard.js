@@ -40,7 +40,12 @@
       $(f).textContent = Number(d[f] || 0).toLocaleString();
     }
     const n = (v) => Number(v || 0).toLocaleString();
-    const tok = (o) => (o.prompt_tokens || o.completion_tokens ? `, ${n(o.prompt_tokens)} prompt and ${n(o.completion_tokens)} completion tokens` : "");
+    const cur = d.currency || "USD";
+    const money = (v) => `${Number(v || 0).toLocaleString(undefined, { maximumFractionDigits: 6 })} ${cur}`;
+    const tok = (o) => (o.prompt_tokens || o.completion_tokens ? `, ${n(o.prompt_tokens)} prompt and ${n(o.completion_tokens)} completion tokens` : "") +
+      (Number(o.spend) > 0 ? `, ${money(o.spend)}` : "");
+    $("spend").textContent = Number(d.spend || 0).toLocaleString(undefined, { maximumFractionDigits: 4 });
+    $("currency").textContent = `(${cur})`;
     $("uptime").textContent = fmtUptime(d.uptime_secs);
     if (last !== null) {
       const dt = Math.max(1, d.uptime_secs - last.t);
@@ -62,6 +67,7 @@
       const url = document.createElement("span");
       url.className = "url";
       url.textContent = b.url;
+      if (b.provider && b.provider !== "openai") url.title = `Requests translated to the ${b.provider} API`;
       const st = document.createElement("span");
       st.className = "st";
       st.textContent = `${b.up ? "available" : "paused"}, ${b.active} active, ${Number(b.requests).toLocaleString()} requests, ${Number(b.errors).toLocaleString()} errors, first byte p95 ${ms(b.ttfb_p95)}${tok(b)}`;
@@ -97,9 +103,12 @@
         st.className = "st";
         const u = usage && usage.keys.find((x) => x.name === k.name);
         const b = u && u.budget;
+        const sb = u && u.spend_budget;
         const scope = usage && usage.scope === "cluster" ? " across the cluster" : "";
         st.textContent = `${n(k.requests)} requests, ${n(k.rate_limited)} over quota${tok(k)}` +
-          (b ? `, budget ${n(b.used)} of ${n(b.tokens)} tokens per ${b.period}${scope}${b.remaining === 0 ? " (used up)" : ""}` : "");
+          (b ? `, budget ${n(b.used)} of ${n(b.tokens)} tokens per ${b.period}${scope}${b.remaining === 0 ? " (used up)" : ""}` : "") +
+          (sb ? `, spent ${money(sb.used)} of ${money(sb.amount)} per ${sb.period}${scope}${Number(sb.remaining) === 0 ? " (used up)" : ""}` : "") +
+          (Number(k.spend_exceeded) > 0 ? `, ${n(k.spend_exceeded)} refused over spend` : "");
         row.append(name, st);
         kb.appendChild(row);
       }
