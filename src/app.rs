@@ -1051,9 +1051,12 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), auth_admin));
 
     let mut api = Router::new()
-        .route("/v1/*path", any(proxy::proxy))
+        .route("/v1/{*path}", any(proxy::proxy))
         .layer(middleware::from_fn_with_state(state.clone(), auth_api))
-        .layer(TimeoutLayer::new(cfg.request_timeout));
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            cfg.request_timeout,
+        ));
     // CORS sits outside authentication so preflight requests are answered without a key.
     if let Some(c) = cors(&cfg.cors_origins) {
         api = api.layer(c);
