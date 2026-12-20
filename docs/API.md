@@ -47,6 +47,28 @@ LM Studio, SGLang and others. Backends written `anthropic+https://…` or `gemin
 
 ### Processing order
 
+```mermaid
+flowchart TD
+    req(["Request to /v1/*"]) --> cors{"OPTIONS preflight?"}
+    cors -->|yes| pre["Preflight answered<br/>with CORS headers"]
+    cors -->|no| auth{"Valid key?"}
+    auth -->|no| e401["401"]
+    auth -->|yes| quota{"Quota, token budget,<br/>spend budget, IP limit"}
+    quota -->|exceeded| e429["429 with Retry-After<br/>and x-ratelimit-scope"]
+    quota -->|ok| body{"Body within<br/>MAX_BODY_BYTES?"}
+    body -->|no| e413["413"]
+    body -->|yes| route{"Model route"}
+    route -->|"unknown model, strict"| e404["404"]
+    route --> cache{"Cached?"}
+    cache -->|hit| hit["200 from cache"]
+    cache -->|miss| tr["Translate for anthropic+<br/>and gemini+ backends"]
+    tr --> lb["Pick a backend, fail over<br/>until the first byte"]
+    lb -->|"none answered"| e502["502, or the last<br/>backend's 502/503/504"]
+    lb --> stream["Stream the answer,<br/>count tokens and spend"]
+```
+
+The numbered list gives the details of each step:
+
 1. **CORS** preflight answered here when `CORS_ALLOWED_ORIGINS` is set (no key needed for `OPTIONS`).
 2. **Timeout**: `REQUEST_TIMEOUT_SECS` (300 s) until the backend's response headers.
 3. **Authentication** (above).

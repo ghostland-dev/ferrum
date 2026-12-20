@@ -69,6 +69,10 @@
         const lang = l.slice(3).trim(); const buf = []; i++;
         while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
         i++;
+        if (lang === "mermaid") {
+          out.push(`<figure class="diagram"><pre class="diagram-src">${esc(buf.join("\n"))}</pre></figure>`);
+          continue;
+        }
         out.push(`<div class="code-box"><button class="copy" type="button">Copy</button><pre><code${lang ? ` data-lang="${esc(lang)}"` : ""}>${esc(buf.join("\n"))}</code></pre></div>`);
         continue;
       }
@@ -124,6 +128,60 @@
     return cache[d.id];
   }
 
+  /* ───────── Mermaid diagrams: loaded only for pages that have one ───────── */
+  const MERMAID = {
+    src: "https://cdn.jsdelivr.net/npm/mermaid@13.0.0/dist/mermaid.min.js",
+    integrity: "sha256-v4VTMtkJyKXsmUwXPgEhEN6gCf8fxdVizXNqdtSXG8U=",
+  };
+  let mermaidLoad = null;
+  function loadMermaid() {
+    mermaidLoad ||= new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      Object.assign(s, { src: MERMAID.src, integrity: MERMAID.integrity, crossOrigin: "anonymous", referrerPolicy: "no-referrer" });
+      s.onload = () => (window.mermaid ? resolve(window.mermaid) : reject(new Error("mermaid missing")));
+      s.onerror = () => { mermaidLoad = null; reject(new Error("mermaid failed to load")); };
+      document.head.append(s);
+    });
+    return mermaidLoad;
+  }
+  let diagramSeq = 0;
+  async function drawDiagrams() {
+    const boxes = [...document.querySelectorAll("#doc figure.diagram")];
+    if (!boxes.length) return;
+    let mermaid;
+    try { mermaid = await loadMermaid(); } catch (_) { return; } // the source stays readable
+    const css = getComputedStyle(document.documentElement);
+    const v = (n) => css.getPropertyValue(n).trim();
+    const dark = document.documentElement.dataset.theme ? document.documentElement.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+    mermaid.initialize({
+      startOnLoad: false, securityLevel: "strict", theme: "base", darkMode: dark,
+      fontFamily: 'system-ui, -apple-system, "Segoe UI", Inter, sans-serif',
+      themeVariables: {
+        darkMode: dark, background: v("--card"), fontSize: "14px",
+        primaryColor: v("--bg2"), primaryTextColor: v("--ink"), primaryBorderColor: v("--accent"),
+        secondaryColor: v("--card"), tertiaryColor: v("--bg"), lineColor: v("--mute"), textColor: v("--ink"),
+        clusterBkg: v("--bg"), clusterBorder: v("--line"), edgeLabelBackground: v("--card"),
+        actorBkg: v("--bg2"), actorBorder: v("--accent"), actorTextColor: v("--ink"), actorLineColor: v("--line"),
+        signalColor: v("--ink"), signalTextColor: v("--ink"), labelBoxBkgColor: v("--bg2"), labelBoxBorderColor: v("--line"),
+        noteBkgColor: v("--bg2"), noteBorderColor: v("--line"), noteTextColor: v("--ink"),
+        sequenceNumberColor: "#ffffff", activationBkgColor: v("--bg2"), activationBorderColor: v("--accent"),
+        attributeBackgroundColorOdd: v("--card"), attributeBackgroundColorEven: v("--bg2"),
+      },
+    });
+    for (const box of boxes) {
+      const src = box.querySelector(".diagram-src");
+      try {
+        const { svg } = await mermaid.render(`diagram-${++diagramSeq}`, src.textContent);
+        let out = box.querySelector(".diagram-svg");
+        if (!out) { out = document.createElement("div"); out.className = "diagram-svg"; box.append(out); }
+        out.innerHTML = svg;
+        box.classList.add("drawn");
+      } catch (_) { box.classList.remove("drawn"); }
+    }
+  }
+  $("#theme").addEventListener("click", () => { if (mermaidLoad) drawDiagrams(); });
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (mermaidLoad) drawDiagrams(); });
+
   const nav = $("#doc-nav");
   let group = "";
   for (const d of DOCS) {
@@ -141,6 +199,7 @@
     try {
       const { html, toc } = render(await fetchDoc(d));
       $("#doc").innerHTML = html;
+      drawDiagrams();
       $("#doc-toc").innerHTML = toc.map((t) => `<li class="l${t.n}"><a href="#${t.id}">${t.text}</a></li>`).join("");
     } catch (e) {
       $("#doc").innerHTML = `<h1>${d.title}</h1><p>This page could not be loaded. Read it <a href="${REPO}/blob/main/${d.root ? "" : "docs/"}${d.id}.md">on GitHub</a>.</p>`;

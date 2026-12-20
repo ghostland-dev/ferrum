@@ -6,21 +6,29 @@ Ferrum is one process built on `tokio`, `hyper` and `axum`. It listens on one po
 certificate file or automatic certificates are configured) and routes each request to one of four places: health probes, admin endpoints, the AI
 gateway or the static files.
 
-```
-                       ┌──────────────────────────── Ferrum ─────────────────────────────┐
- client ──HTTP(S)──►   │ compression, body limit, concurrency cap, load shedding          │
-                       │ security headers, request id, access log, latency histogram      │
-                       │   ├─ /healthz /readyz /_ferrum                         (public)   │
-                       │   ├─ /metrics /_ferrum/stats ─► admin auth                         │
-                       │   ├─ /v1/*  ─► CORS ─► timeout ─► key auth ─► quota ─► IP limit    │──► route "default"
-                       │   │          ─► model route ─► cache ─► backend selection      │──► route "llama3*"
-                       │   │          ─► streaming proxy ─► token usage                  │──► ...
-                       │   └─ everything else ─► static files + SPA fallback               │
-                       └──────────────────────────────────────────────────────────────────┘
-                              ▲ keys, backends, model routes, TLS certificate (reloaded live)
-                              ▼ Redis (optional): shared rate limits and quotas
-                              ▼ OTLP collector (optional): traces
-                              ▲ ACME server (optional): certificates
+```mermaid
+flowchart TB
+    client(["Client"]) -->|"HTTP/1.1 or HTTP/2, optional TLS"| edge
+    acme["ACME server"] -. "certificates (optional)" .-> edge
+
+    subgraph ferrum ["Ferrum, one process"]
+        edge["Compression, body limit, concurrency cap, load shedding<br/>security headers, request id, access log"]
+        edge --> probes["/healthz /readyz /_ferrum<br/>public"]
+        edge --> admin["/metrics /_ferrum/stats<br/>/_ferrum/usage<br/>admin key"]
+        edge --> gw["/v1/*<br/>user key"]
+        edge --> files["Static files<br/>SPA fallback"]
+        gw --> guard["CORS, timeout, key auth, quota,<br/>token and spend budgets, IP limit"]
+        guard --> pick["Model route, cache,<br/>translation for anthropic+ and gemini+"]
+        pick --> lb["Backend selection, failover,<br/>streaming, tokens and spend"]
+    end
+
+    lb --> r1[("Route default<br/>vLLM, Ollama")]
+    lb --> r2[("Route llama3*")]
+    lb --> r3[("Route claude-*<br/>Anthropic API")]
+
+    cfg[/"Keys, backends, routes,<br/>prices, certificate"/] -. "reloaded live" .-> ferrum
+    ferrum <-. "limits, budgets, usage,<br/>certificates (optional)" .-> redis[("Redis")]
+    ferrum -. "traces, metrics (optional)" .-> otel["OTLP collector"]
 ```
 
 Authentication runs before rate limiting, so requests without a valid key never consume the limits of real users.
@@ -47,6 +55,33 @@ They are counted separately in `ferrum_unauthorized_total`.
 | `src/metrics.rs` | Lock-free counters and histograms, Prometheus and JSON formatting |
 
 ## Life of an AI request
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant F as Ferrum
+    participant R as Redis (optional)
+    participant B1 as Backend 1
+    participant B2 as Backend 2
+    C->>F: POST /v1/chat/completions
+    F->>F: key auth (SHA-256, constant time)
+    F->>R: quota, token and spend budgets, IP limit
+    R-->>F: counters
+    F->>F: body, model route, cache, translation
+    F->>B1: request
+    B1-->>F: 503 or connection error
+    Note over F,B1: Backend 1 paused for BACKEND_COOLDOWN_SECS
+    F->>B2: same request, replayed
+    B2-->>F: 200, response headers
+    F-->>C: chunks relayed as they arrive
+    B2-->>F: last chunk, with usage
+    F-->>C: end of stream
+    F->>F: tokens and spend added to key, backend and route
+    F--)R: tokens and spend added to the cluster totals
+```
+
+Failover can only happen before step 10: once the first byte has reached the client, the request is never replayed.
 
 1. **Request id**: taken from `x-request-id` if `TRUST_PROXY=true` and valid, otherwise generated with a per-instance prefix.
 2. **Authentication**: the key from `Authorization: Bearer` or `x-api-key` is hashed with SHA-256 and compared in constant time
@@ -78,6 +113,20 @@ They are counted separately in `ferrum_unauthorized_total`.
 
 ## Backend health
 
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Available
+    Available --> Paused: request fails, or 502, 503, 504
+    Available --> Paused: active probe fails
+    Paused --> Available: active probe succeeds
+    Paused --> Available: cooldown ends (passive only)
+    note right of Paused
+        still tried after every
+        available backend
+    end note
+```
+
 Two mechanisms work together:
 
 * **Passive**: a real request that fails pauses the backend for the cooldown. No extra traffic, reacts within one request.
@@ -92,6 +141,14 @@ one route pauses it for the other too.
 
 ## Live reload
 
+```mermaid
+flowchart LR
+    trig["File modified<br/>or SIGHUP"] --> parse["Parse and validate<br/>the whole file"]
+    parse -->|valid| swap["Atomic swap (arc-swap):<br/>new requests use it"]
+    parse -->|"any error"| keep["Previous version stays,<br/>error logged and counted"]
+    swap --> state["Counters, health and limiters<br/>kept by name or URL"]
+```
+
 A background task watches the keys file, the backend file, the routes file and the TLS certificate (modification time, every
 `RELOAD_INTERVAL_SECS`) and also reacts to `SIGHUP`. Each file is parsed and validated completely, then swapped in with a single
 atomic pointer store (`arc-swap`). Requests in progress keep the version they started with. A file with an error is refused and
@@ -100,6 +157,55 @@ active requests and counters, so a reload never resets the dashboard or confuses
 
 Automatic certificates are renewed by a separate task that comes with the ACME client. Certificates are requested when
 they are missing or close to expiry, stored in `ACME_CACHE_DIR`, and swapped in for new connections without a restart.
+
+## Data model
+
+What the configuration describes, and what each answer is counted against:
+
+```mermaid
+erDiagram
+    API_KEY {
+        string name "label in metrics and logs"
+        sha256 digest "the key is never stored"
+        enum role "user or admin"
+        int rpm "requests per minute, 0 = none"
+    }
+    TOKEN_BUDGET {
+        int tokens
+        enum period "hour, day, week, month"
+    }
+    SPEND_BUDGET {
+        decimal amount "in PRICE_CURRENCY"
+        enum period "hour, day, week, month"
+    }
+    ROUTE {
+        string pattern "exact name or prefix*"
+    }
+    BACKEND {
+        string url
+        enum provider "openai, anthropic, gemini"
+    }
+    PRICE {
+        string pattern "exact name or prefix*"
+        decimal input "per million tokens"
+        decimal output "per million tokens"
+    }
+    ANSWER {
+        string model
+        int prompt_tokens
+        int completion_tokens
+        decimal cost
+    }
+    API_KEY ||--o| TOKEN_BUDGET : "tokens="
+    API_KEY ||--o| SPEND_BUDGET : "spend="
+    ROUTE }o--|{ BACKEND : "sends to"
+    API_KEY ||--o{ ANSWER : "is charged for"
+    ROUTE ||--o{ ANSWER : counts
+    BACKEND ||--o{ ANSWER : serves
+    PRICE |o--o{ ANSWER : prices
+```
+
+A backend listed in several routes is a single backend, and the route named `default` is `UPSTREAM_URLS`.
 
 ## Design choices
 
