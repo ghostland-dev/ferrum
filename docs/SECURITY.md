@@ -96,5 +96,5 @@ provenance attestations and an SBOM:
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify oci://ghcr.io/ghostland-dev/ferrum:0.5.0 --owner ghostland-dev
+gh attestation verify oci://ghcr.io/ghostland-dev/ferrum:0.6.0 --owner ghostland-dev
 ```

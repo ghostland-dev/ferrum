@@ -189,7 +189,7 @@ The same data as JSON, sent with `Cache-Control: no-store`:
 
 ```json
 {
-  "version": "0.5.0",
+  "version": "0.6.0",
   "instance": "a1b2c3",
   "uptime_secs": 3600,
   "draining": false,
