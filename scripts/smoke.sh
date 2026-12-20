@@ -221,8 +221,56 @@ check "OpenAI-style error code token_budget_exceeded" 'curl -s -H "Authorization
 check "tokens=none: no budget for that key" '[ "$(code -H "Authorization: Bearer $FREE_KEY" -X POST $BU/v1/chat -d "{}")" = 200 ] && ! chat $BU $FREE_KEY | grep -qi x-ratelimit-limit-tokens'
 check "KEY_TOKEN_BUDGET applies to keys without tokens=" 'chat $BU smoke-other-key-0001 | grep -qi "^x-ratelimit-limit-tokens: 1000"'
 check "refusals counted per key" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $BU/metrics | grep -q "^ferrum_key_token_budget_exceeded_total{key=\"capped\"} 2"'
-check "/_ferrum/usage shows the budget window" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $BU/_ferrum/usage | grep -q "\"name\":\"capped\",\"prompt_tokens\":22,\"completion_tokens\":6,\"budget\":{\"tokens\":20,\"period\":\"day\",\"used\":28,\"remaining\":0"'
+check "/_ferrum/usage shows the budget window" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $BU/_ferrum/usage | grep -q "\"name\":\"capped\",\"prompt_tokens\":22,\"completion_tokens\":6,\"spend\":0,\"budget\":{\"tokens\":20,\"period\":\"day\",\"used\":28,\"remaining\":0"'
 check "/_ferrum/usage needs an admin key" '[ "$(code -H "Authorization: Bearer $FREE_KEY" $BU/_ferrum/usage)" = 403 ]'
+
+echo "Translation to Anthropic and Gemini"
+python3 scripts/fake_backend.py 19103 P & PIDS+=($!)
+for _ in $(seq 50); do curl -s -o /dev/null http://127.0.0.1:19103/ && break; sleep 0.1; done
+SPEND_KEY=smoke-spender-key-001
+printf 'spender %s spend=0.02/day\nreader %s\nops %s role=admin\n' $SPEND_KEY $USER_KEY $ADMIN_KEY > "$TMP/spend-keys"
+env -i PATH="$PATH" BIND=127.0.0.1:18087 API_KEYS_FILE="$TMP/spend-keys" \
+  UPSTREAM_URLS=http://127.0.0.1:19101 \
+  MODEL_ROUTES="claude-* anthropic+http://127.0.0.1:19103; gemini-* gemini+http://127.0.0.1:19103; nokey-* anthropic+http://127.0.0.1:19103" \
+  ANTHROPIC_API_KEY=sk-ant-test GEMINI_API_KEY=g-test \
+  MODEL_PRICES="claude-* 3 15; gemini-* 1 2; pricey 1000 1000" PRICE_CURRENCY=EUR \
+  "$BIN" > "$TMP/translate.log" 2>&1 & PIDS+=($!)
+TU=http://127.0.0.1:18087
+wait_up $TU
+cc() { curl -s --max-time 5 -H "Authorization: Bearer $USER_KEY" -H "content-type: application/json" "$TU/v1/chat/completions" -d "$1"; }
+MSG='"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}]'
+A1=$(cc "{\"model\":\"claude-test\",$MSG}")
+check "Anthropic: OpenAI answer from /v1/messages" 'echo "$A1" | grep -q "\"object\":\"chat.completion\"" && echo "$A1" | grep -q "\"finish_reason\":\"stop\""'
+check "Anthropic: system prompt, max_tokens and API key sent the Anthropic way" 'echo "$A1" | grep -q "claude system=be brief max_tokens=4096 turns=1"'
+check "Anthropic: usage in OpenAI fields" 'echo "$A1" | grep -q "\"usage\":{\"completion_tokens\":5,\"prompt_tokens\":10,\"total_tokens\":15}"'
+A2=$(curl -sN --max-time 5 -H "Authorization: Bearer $USER_KEY" "$TU/v1/chat/completions" -d "{\"model\":\"claude-test\",\"stream\":true,\"stream_options\":{\"include_usage\":true},$MSG}")
+check "Anthropic stream: OpenAI chunks, usage chunk, [DONE]" 'echo "$A2" | grep -q "chat.completion.chunk" && echo "$A2" | grep -q "\"content\":\" streamed\"" && echo "$A2" | grep -q "\"total_tokens\":15" && echo "$A2" | tail -2 | grep -q "data: \[DONE\]"'
+check "Anthropic stream: served as text/event-stream" 'curl -s -o /dev/null -D - --max-time 5 -H "Authorization: Bearer $USER_KEY" "$TU/v1/chat/completions" -d "{\"model\":\"claude-test\",\"stream\":true,$MSG}" | grep -qi "^content-type: text/event-stream"'
+G1=$(cc "{\"model\":\"gemini-test\",$MSG}")
+check "Gemini: OpenAI answer from generateContent" 'echo "$G1" | grep -q "gemini model=gemini-test system=be brief turns=1" && echo "$G1" | grep -q "\"total_tokens\":10"'
+G2=$(curl -sN --max-time 5 -H "Authorization: Bearer $USER_KEY" "$TU/v1/chat/completions" -d "{\"model\":\"gemini-test\",\"stream\":true,$MSG}")
+check "Gemini stream: OpenAI chunks and [DONE]" 'echo "$G2" | grep -q "\"content\":\"gemini\"" && echo "$G2" | grep -q "\"finish_reason\":\"stop\"" && echo "$G2" | grep -q "data: \[DONE\]"'
+check "backend error: same status, OpenAI error shape" '[ "$(code -H "Authorization: Bearer $USER_KEY" $TU/v1/chat/completions -d "{\"model\":\"claude-error\",$MSG}")" = 400 ] && cc "{\"model\":\"claude-error\",$MSG}" | grep -q "\"error\":{\"code\":\"invalid_request_error\",\"message\":\"claude-error is not a model\""'
+check "untranslatable request → 400 before any backend" '[ "$(code -H "Authorization: Bearer $USER_KEY" $TU/v1/chat/completions -d "{\"model\":\"claude-test\",\"messages\":[]}")" = 400 ]'
+check "other endpoints on a translated route → 404 unsupported_endpoint" '[ "$(code -H "Authorization: Bearer $USER_KEY" $TU/v1/embeddings -d "{\"model\":\"claude-test\"}")" = 404 ] && curl -s -H "Authorization: Bearer $USER_KEY" $TU/v1/embeddings -d "{\"model\":\"claude-test\"}" | grep -q unsupported_endpoint'
+check "the client's key is never sent: the provider key is" '! grep -q "invalid x-api-key" <<< "$A1"'
+check "translated tokens counted per route" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $TU/metrics | grep -q "^ferrum_route_prompt_tokens_total{route=\"claude-\*\"} 30"'
+
+echo "Spend tracking"
+# 3 Anthropic answers × (10 × 3 + 5 × 15) per million = 0.000315; 2 Gemini × (4 × 1 + 6 × 2) = 0.000032
+check "spend per route, in the price currency" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $TU/metrics | grep -q "^ferrum_route_spend_total{route=\"claude-\*\",currency=\"EUR\"} 0.000315" && curl -s -H "Authorization: Bearer $ADMIN_KEY" $TU/metrics | grep -q "^ferrum_route_spend_total{route=\"gemini-\*\",currency=\"EUR\"} 0.000032"'
+check "spend per key" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $TU/metrics | grep -q "^ferrum_key_spend_total{key=\"reader\",currency=\"EUR\"} 0.000347"'
+cc '{"model":"unknown-model"}' > /dev/null; curl -s -H "Authorization: Bearer $USER_KEY" -X POST $TU/v1/json -d '{"model":"unknown-model"}' > /dev/null; sleep 0.2
+check "models without a price are counted as unpriced" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $TU/metrics | grep -q "^ferrum_unpriced_responses_total [1-9]"'
+sp() { curl -s -o /dev/null -D - --max-time 5 -H "Authorization: Bearer $SPEND_KEY" -X POST $TU/v1/json -d '{"model":"pricey"}'; }
+# 12 tokens at 1000 per million = 0.012 per answer, budget 0.02 per day
+S1=$(sp); sleep 0.2; S2=$(sp); sleep 0.2; S3=$(curl -s -D - --max-time 5 -H "Authorization: Bearer $SPEND_KEY" -X POST $TU/v1/json -d '{"model":"pricey"}')
+check "spend budget: answers until it is used up, then 429 scope spend" 'echo "$S1" | grep -q "^HTTP/1.1 200" && echo "$S2" | grep -q "^HTTP/1.1 200" && echo "$S3" | grep -q "^HTTP/1.1 429" && echo "$S3" | grep -qi "^x-ratelimit-scope: spend"'
+check "spend budget error says what was spent" 'echo "$S3" | grep -q "\"code\":\"spend_budget_exceeded\"" && echo "$S3" | grep -q "0.024 EUR spent, 0.02 EUR allowed per day"'
+check "/_ferrum/usage shows spend and the spend window" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $TU/_ferrum/usage | grep -q "\"currency\":\"EUR\"" && curl -s -H "Authorization: Bearer $ADMIN_KEY" $TU/_ferrum/usage | grep -q "\"name\":\"spender\",\"prompt_tokens\":14,\"completion_tokens\":10,\"spend\":0.024,\"budget\":null,\"spend_budget\":{\"amount\":0.02,\"period\":\"day\",\"used\":0.024,\"remaining\":0"'
+check "/_ferrum/stats reports spend and backend providers" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" $TU/_ferrum/stats | grep -q "\"currency\":\"EUR\"" && curl -s -H "Authorization: Bearer $ADMIN_KEY" $TU/_ferrum/stats | grep -q "\"provider\":\"anthropic\""'
+check "--check-config warns about a provider backend without its key" 'env -i PATH="$PATH" API_KEYS=$USER_KEY UPSTREAM_URLS=anthropic+https://api.anthropic.com "$BIN" --check-config 2>&1 | grep -q "^warning: ANTHROPIC_API_KEY and UPSTREAM_API_KEY are both unset"'
+check "--check-config warns about a spend budget without prices" 'env -i PATH="$PATH" API_KEYS=$USER_KEY KEY_SPEND_BUDGET=5/day "$BIN" --check-config 2>&1 | grep -q "^warning: a spend budget is set but MODEL_PRICES is empty"'
 
 if command -v redis-server >/dev/null; then
   echo "Cluster: limits shared through Redis"
@@ -247,8 +295,17 @@ if command -v redis-server >/dev/null; then
   check "token budget shared: the second instance sees the first one's tokens" 'chat http://127.0.0.1:18094 $CAP_KEY | grep -qi "^x-ratelimit-remaining-tokens: 6"'
   sleep 0.4
   check "budget used up on one instance is used up on the other" 'chat http://127.0.0.1:18093 $CAP_KEY | grep -q "^HTTP/1.1 429"'
-  check "/_ferrum/usage adds up the whole cluster" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" http://127.0.0.1:18093/_ferrum/usage | grep -q "\"scope\":\"cluster\",\"keys\":\[{\"name\":\"capped\",\"prompt_tokens\":22,\"completion_tokens\":6"'
+  check "/_ferrum/usage adds up the whole cluster" 'curl -s -H "Authorization: Bearer $ADMIN_KEY" http://127.0.0.1:18093/_ferrum/usage | grep -q "\"scope\":\"cluster\",\"currency\":\"USD\",\"keys\":\[{\"name\":\"capped\",\"prompt_tokens\":22,\"completion_tokens\":6"'
   check "usage kept in Redis under the prefix" '[ "$(redis-cli -p 16379 hget budget:usage:capped prompt)" = 22 ]'
+  for p in 18095 18096; do
+    env -i PATH="$PATH" BIND=127.0.0.1:$p API_KEYS_FILE="$TMP/spend-keys" UPSTREAM_URLS=http://127.0.0.1:19102 \
+      MODEL_PRICES="pricey 1000 1000" REDIS_URL=redis://127.0.0.1:16379 REDIS_PREFIX=spend: "$BIN" > "$TMP/rs$p.log" 2>&1 & PIDS+=($!)
+  done
+  wait_up http://127.0.0.1:18095; wait_up http://127.0.0.1:18096; sleep 1
+  spx() { curl -s -o /dev/null -D - --max-time 5 -H "Authorization: Bearer $SPEND_KEY" -X POST "$1/v1/json" -d '{"model":"pricey"}'; }
+  spx http://127.0.0.1:18095 > /dev/null; sleep 0.4; spx http://127.0.0.1:18096 > /dev/null; sleep 0.4
+  check "spend budget shared: used up across two instances" 'spx http://127.0.0.1:18095 | grep -q "^HTTP/1.1 429"'
+  check "spend kept in Redis, in nanos" '[ "$(redis-cli -p 16379 hget spend:usage:spender spend)" = 24000000 ]'
   kill $R; sleep 1.1
   check "Redis down: requests still served (fail open)" '[ "$(code -H "Authorization: Bearer $USER_KEY" http://127.0.0.1:18091/v1/x)" = 200 ]'
   check "Redis errors counted" 'curl -s -H "Authorization: Bearer $USER_KEY" http://127.0.0.1:18091/metrics | grep -q "^ferrum_redis_errors_total [1-9]"'
