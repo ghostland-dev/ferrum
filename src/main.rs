@@ -19,8 +19,10 @@ mod config;
 mod keys;
 mod limits;
 mod metrics;
+mod pricing;
 mod proxy;
 mod telemetry;
+mod translate;
 mod usage;
 
 use std::{
@@ -42,6 +44,7 @@ use crate::{
     keys::{KeyStore, Registry, Role},
     limits::Limits,
     metrics::Metrics,
+    pricing::{parse_prices, Prices},
 };
 
 const USAGE: &str = "\
@@ -134,7 +137,7 @@ fn load_keys(cfg: &Config, registry: &Registry) -> Result<KeyStore, Vec<String>>
             )]);
         }
     }
-    Ok(registry.build(defs, cfg.key_rpm, cfg.key_budget))
+    Ok(registry.build(defs, cfg.key_rpm, cfg.key_budget, cfg.key_spend_budget))
 }
 
 fn load_upstreams(cfg: &Config) -> Result<Vec<String>, Vec<String>> {
@@ -177,6 +180,19 @@ fn load_routes(cfg: &Config) -> Result<Vec<RouteDef>, Vec<String>> {
     })
 }
 
+fn load_prices(cfg: &Config) -> Result<Prices, Vec<String>> {
+    let Some(path) = &cfg.prices_file else {
+        return Ok(Prices::new(cfg.prices.clone()));
+    };
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| vec![format!("MODEL_PRICES_FILE {}: {e}", path.display())])?;
+    parse_prices(&text).map(Prices::new).map_err(|errs| {
+        errs.into_iter()
+            .map(|e| format!("MODEL_PRICES_FILE: {e}"))
+            .collect()
+    })
+}
+
 fn check_config() -> ExitCode {
     let mut errors = Vec::new();
     match Config::from_env() {
@@ -186,12 +202,23 @@ fn check_config() -> ExitCode {
             if let Err(e) = &keys {
                 errors.extend(e.clone());
             }
-            if let Err(e) = load_upstreams(&cfg) {
+            let upstreams = load_upstreams(&cfg).unwrap_or_else(|e| {
                 errors.extend(e);
-            }
-            if let Err(e) = load_routes(&cfg) {
+                Vec::new()
+            });
+            let routes = load_routes(&cfg).unwrap_or_else(|e| {
                 errors.extend(e);
-            }
+                Vec::new()
+            });
+            let prices = load_prices(&cfg).unwrap_or_else(|e| {
+                errors.extend(e);
+                Prices::default()
+            });
+            let urls: Vec<&str> = upstreams
+                .iter()
+                .chain(routes.iter().flat_map(|r| r.urls.iter()))
+                .map(String::as_str)
+                .collect();
             if let Some(p) = &cfg.acme_ca_file {
                 if let Err(e) = acme_client_config(p) {
                     errors.push(e);
@@ -204,7 +231,10 @@ fn check_config() -> ExitCode {
             }
             if let (true, Ok(k)) = (errors.is_empty(), &keys) {
                 println!("{}", cfg.summary(k.count(Role::User), k.count(Role::Admin)));
-                for w in warnings(&cfg, k) {
+                for w in warnings(&cfg, k)
+                    .into_iter()
+                    .chain(spend_warnings(&cfg, k, &prices, &urls))
+                {
                     println!("warning: {w}");
                 }
                 println!("configuration OK");
@@ -253,6 +283,30 @@ fn warnings(cfg: &Config, keys: &KeyStore) -> Vec<String> {
     w
 }
 
+/// Warnings about spend tracking and translated backends.
+fn spend_warnings(cfg: &Config, keys: &KeyStore, prices: &Prices, urls: &[&str]) -> Vec<String> {
+    let mut w = Vec::new();
+    let spend_budget =
+        cfg.key_spend_budget.is_some() || keys.entries.iter().any(|k| k.spend_budget.is_some());
+    if spend_budget && prices.is_empty() {
+        w.push("a spend budget is set but MODEL_PRICES is empty: nothing has a price, so spend budgets never fill up".into());
+    }
+    for (prefix, key, var) in [
+        ("anthropic+", &cfg.anthropic_api_key, "ANTHROPIC_API_KEY"),
+        ("gemini+", &cfg.gemini_api_key, "GEMINI_API_KEY"),
+    ] {
+        if urls.iter().any(|u| u.starts_with(prefix))
+            && key.is_none()
+            && cfg.upstream_api_key.is_none()
+        {
+            w.push(format!(
+                "{var} and UPSTREAM_API_KEY are both unset: requests to {prefix} backends carry no API key"
+            ));
+        }
+    }
+    w
+}
+
 async fn serve() -> ExitCode {
     let cfg = match Config::from_env() {
         Ok(c) => c,
@@ -280,20 +334,37 @@ async fn serve() -> ExitCode {
 
 async fn run(cfg: Config, instance: String) -> ExitCode {
     let registry = Registry::default();
-    let (keys, upstreams, routes) = match (
+    let (keys, upstreams, routes, prices) = match (
         load_keys(&cfg, &registry),
         load_upstreams(&cfg),
         load_routes(&cfg),
+        load_prices(&cfg),
     ) {
-        (Ok(k), Ok(u), Ok(r)) => (k, u, r),
-        (k, u, r) => {
-            for e in k.err().into_iter().chain(u.err()).chain(r.err()).flatten() {
+        (Ok(k), Ok(u), Ok(r), Ok(p)) => (k, u, r, p),
+        (k, u, r, p) => {
+            for e in k
+                .err()
+                .into_iter()
+                .chain(u.err())
+                .chain(r.err())
+                .chain(p.err())
+                .flatten()
+            {
                 error!("{e}");
             }
             return ExitCode::FAILURE;
         }
     };
-    for w in warnings(&cfg, &keys) {
+    let backend_urls: Vec<&str> = upstreams
+        .iter()
+        .chain(routes.iter().flat_map(|r| r.urls.iter()))
+        .map(String::as_str)
+        .collect();
+    for w in
+        warnings(&cfg, &keys)
+            .into_iter()
+            .chain(spend_warnings(&cfg, &keys, &prices, &backend_urls))
+    {
         warn!("{w}");
     }
 
@@ -407,6 +478,7 @@ async fn run(cfg: Config, instance: String) -> ExitCode {
         registry,
         limits,
         metrics,
+        prices,
         instance,
     ));
     spawn_reloader(state.clone(), tls.clone());
@@ -557,6 +629,7 @@ fn spawn_reloader(s: AppState, tls: Option<RustlsConfig>) {
         &s.cfg.api_keys_file,
         &s.cfg.upstreams_file,
         &s.cfg.model_routes_file,
+        &s.cfg.prices_file,
         &s.cfg.tls_cert,
         &s.cfg.tls_key,
     ]
@@ -641,6 +714,20 @@ async fn reload(s: &Shared, tls: Option<&RustlsConfig>) {
                 ok = false;
                 for e in errs {
                     error!("model routes not reloaded, keeping the previous ones: {e}");
+                }
+            }
+        }
+    }
+    if s.cfg.prices_file.is_some() {
+        match load_prices(&s.cfg) {
+            Ok(p) => {
+                info!("model prices reloaded: {} pattern(s)", p.defs().len());
+                s.prices.store(Arc::new(p));
+            }
+            Err(errs) => {
+                ok = false;
+                for e in errs {
+                    error!("model prices not reloaded, keeping the previous ones: {e}");
                 }
             }
         }

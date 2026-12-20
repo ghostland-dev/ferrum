@@ -7,7 +7,9 @@ use std::{fmt::Write as _, net::SocketAddr, path::PathBuf, str::FromStr, time::D
 
 use crate::{
     backends::{parse_routes, RouteDef},
-    budget::Budget,
+    budget::{Budget, SpendBudget},
+    pricing::{parse_prices, PriceDef},
+    translate::Provider,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +46,17 @@ pub struct Config {
     pub model_routes_file: Option<PathBuf>,
     pub model_routes_strict: bool,
 
+    // Translation to other provider APIs
+    pub anthropic_api_key: Option<String>,
+    pub gemini_api_key: Option<String>,
+    /// `max_tokens` sent to Anthropic when the client sets none (Anthropic requires one).
+    pub translate_max_tokens: u64,
+
+    // Spend
+    pub prices: Vec<PriceDef>,
+    pub prices_file: Option<PathBuf>,
+    pub currency: String,
+
     // Access control
     pub api_keys: Vec<String>,
     pub admin_keys: Vec<String>,
@@ -51,6 +64,7 @@ pub struct Config {
     pub allow_anonymous: bool,
     pub key_rpm: u32,
     pub key_budget: Option<Budget>,
+    pub key_spend_budget: Option<SpendBudget>,
     pub rate_limit_rps: u32,
     pub trust_proxy: bool,
     pub cors_origins: Vec<String>,
@@ -200,15 +214,22 @@ pub fn split_list(s: &str) -> impl Iterator<Item = &str> {
         .filter(|x| !x.is_empty() && !x.starts_with('#'))
 }
 
-/// Checks that a backend URL is absolute http(s) with a host.
+/// Checks that a backend URL is absolute http(s) with a host. A provider prefix
+/// (`anthropic+https://…`, `gemini+https://…`) asks for translation from the OpenAI format;
+/// `openai+` is the same as no prefix.
 pub fn validate_upstream(u: &str) -> Result<String, String> {
-    let url = reqwest::Url::parse(u).map_err(|e| format!("invalid backend URL {u:?}: {e}"))?;
+    let (provider, rest) = Provider::split(u);
+    let url = reqwest::Url::parse(rest).map_err(|e| format!("invalid backend URL {u:?}: {e}"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(format!(
-            "backend URL {u:?} must start with http:// or https://"
+            "backend URL {u:?} must start with http:// or https://, optionally after anthropic+ or gemini+"
         ));
     }
-    Ok(u.trim_end_matches('/').to_string())
+    let rest = rest.trim_end_matches('/');
+    Ok(match provider {
+        Provider::OpenAi => rest.to_string(),
+        p => format!("{}+{rest}", p.as_str()),
+    })
 }
 
 impl Config {
@@ -323,6 +344,32 @@ impl Config {
             }),
             None => Vec::new(),
         };
+
+        let prices_file = e.path("MODEL_PRICES_FILE");
+        let prices = match e.raw("MODEL_PRICES") {
+            Some(_) if prices_file.is_some() => {
+                e.errors
+                    .push("set either MODEL_PRICES or MODEL_PRICES_FILE, not both".into());
+                Vec::new()
+            }
+            Some(text) => parse_prices(&text).unwrap_or_else(|errs| {
+                e.errors
+                    .extend(errs.into_iter().map(|x| format!("MODEL_PRICES: {x}")));
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
+        let currency = e.str("PRICE_CURRENCY", "USD").to_ascii_uppercase();
+        if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_uppercase()) {
+            e.errors.push(format!(
+                "PRICE_CURRENCY: expected a 3-letter currency code such as USD or EUR, got {currency:?}"
+            ));
+        }
+        let translate_max_tokens = e.parse("TRANSLATE_MAX_TOKENS", 4096u64);
+        if translate_max_tokens == 0 {
+            e.errors
+                .push("TRANSLATE_MAX_TOKENS must be at least 1".into());
+        }
 
         let acme_domains = list(&e, &["ACME_DOMAINS"]);
         let acme_challenge = match e.str("ACME_CHALLENGE", "tls-alpn-01").as_str() {
@@ -535,6 +582,12 @@ impl Config {
             model_routes,
             model_routes_file,
             model_routes_strict: e.bool("MODEL_ROUTES_STRICT", false),
+            anthropic_api_key: e.raw("ANTHROPIC_API_KEY"),
+            gemini_api_key: e.raw("GEMINI_API_KEY"),
+            translate_max_tokens,
+            prices,
+            prices_file,
+            currency,
             api_keys,
             admin_keys,
             api_keys_file: e.path("API_KEYS_FILE"),
@@ -545,6 +598,13 @@ impl Config {
                 Some(v) if v == "none" || v == "0" => None,
                 Some(v) => Budget::parse(&v)
                     .map_err(|err| e.errors.push(format!("KEY_TOKEN_BUDGET: {err}")))
+                    .ok(),
+            },
+            key_spend_budget: match e.raw("KEY_SPEND_BUDGET") {
+                None => None,
+                Some(v) if v == "none" || v == "0" => None,
+                Some(v) => SpendBudget::parse(&v)
+                    .map_err(|err| e.errors.push(format!("KEY_SPEND_BUDGET: {err}")))
                     .ok(),
             },
             rate_limit_rps,
@@ -707,6 +767,42 @@ impl Config {
                     }
                 ),
                 None => "none by default (tokens= in the keys file sets one per key)".into(),
+            }
+        );
+        let _ = writeln!(
+            s,
+            "prices            {}",
+            match (&self.prices_file, self.prices.len()) {
+                (Some(p), _) => format!("from {} (reloaded live), {}", p.display(), self.currency),
+                (None, 0) => "none, spend is not tracked".into(),
+                (None, n) => format!("{n} model pattern(s), {}", self.currency),
+            }
+        );
+        let _ = writeln!(
+            s,
+            "spend budget      {}",
+            match self.key_spend_budget {
+                Some(b) => format!(
+                    "{} {} per {} per key by default",
+                    crate::pricing::money(b.nanos),
+                    self.currency,
+                    b.period.as_str()
+                ),
+                None => "none by default (spend= in the keys file sets one per key)".into(),
+            }
+        );
+        let _ = writeln!(
+            s,
+            "translation       Anthropic key {}, Gemini key {}",
+            if self.anthropic_api_key.is_some() {
+                "set"
+            } else {
+                "not set"
+            },
+            if self.gemini_api_key.is_some() {
+                "set"
+            } else {
+                "not set"
             }
         );
         let _ = writeln!(
@@ -898,6 +994,51 @@ mod tests {
         .unwrap()
         .otel_endpoint
         .is_none());
+    }
+
+    #[test]
+    fn prices_spend_budget_and_providers() {
+        let c = cfg(&[
+            (
+                "UPSTREAM_URLS",
+                "anthropic+https://api.anthropic.com/,openai+http://vllm:8000,http://ollama:11434",
+            ),
+            (
+                "MODEL_ROUTES",
+                "gemini-* gemini+https://generativelanguage.googleapis.com",
+            ),
+            ("MODEL_PRICES", "gpt-4o 2.5 10; claude-* 3 15"),
+            ("PRICE_CURRENCY", "eur"),
+            ("KEY_SPEND_BUDGET", "25/month"),
+        ])
+        .unwrap();
+        assert_eq!(
+            c.upstreams,
+            [
+                "anthropic+https://api.anthropic.com",
+                "http://vllm:8000",
+                "http://ollama:11434"
+            ]
+        );
+        assert_eq!(
+            c.model_routes[0].urls,
+            ["gemini+https://generativelanguage.googleapis.com"]
+        );
+        assert_eq!(c.prices.len(), 2);
+        assert_eq!(c.currency, "EUR");
+        assert_eq!(c.key_spend_budget.unwrap().nanos, 25_000_000_000);
+        assert_eq!(c.translate_max_tokens, 4096);
+        let errs = cfg(&[
+            ("UPSTREAM_URLS", "mistral+https://api.mistral.ai"),
+            ("MODEL_PRICES", "gpt-4o 2.5"),
+            ("PRICE_CURRENCY", "dollars"),
+            ("KEY_SPEND_BUDGET", "lots/month"),
+            ("TRANSLATE_MAX_TOKENS", "0"),
+        ])
+        .unwrap_err();
+        // the unknown provider also leaves no backend
+        assert_eq!(errs.len(), 6, "{errs:?}");
+        assert!(cfg(&[("MODEL_PRICES", "a 1 1"), ("MODEL_PRICES_FILE", "/p")]).is_err());
     }
 
     #[test]

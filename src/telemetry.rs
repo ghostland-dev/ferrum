@@ -381,12 +381,46 @@ fn register(meter: &Meter, state: &AppState) {
             }
         })
         .build();
+    // Spend, in the price currency (the unit is the currency code, as UCUM suggests).
+    let s = state.clone();
+    meter
+        .f64_observable_counter("ferrum.key.spend")
+        .with_unit(state.cfg.currency.clone())
+        .with_description("Money spent by each API key, from MODEL_PRICES")
+        .with_callback(move |o| {
+            for (name, st) in s.registry.snapshot() {
+                o.observe(
+                    st.spend.load(Relaxed) as f64 / 1e9,
+                    &[KeyValue::new("ferrum.key", name)],
+                );
+            }
+        })
+        .build();
+    let s = state.clone();
+    meter
+        .f64_observable_counter("ferrum.route.spend")
+        .with_unit(state.cfg.currency.clone())
+        .with_description("Money spent per model route, from MODEL_PRICES")
+        .with_callback(move |o| {
+            for g in s.pool.groups() {
+                o.observe(
+                    g.stats.spend.get() as f64 / 1e9,
+                    &[KeyValue::new("ferrum.route", g.name.to_string())],
+                );
+            }
+        })
+        .build();
     type KeyGet = fn(&crate::keys::KeyStats) -> u64;
-    let per_key: [(&'static str, &'static str, KeyGet); 3] = [
+    let per_key: [(&'static str, &'static str, KeyGet); 4] = [
         (
             "ferrum.key.requests",
             "Authenticated /v1 requests per key",
             |k| k.requests.load(Relaxed),
+        ),
+        (
+            "ferrum.key.spend_budget_exceeded",
+            "Requests refused because the key's spend budget was used up",
+            |k| k.spend_exceeded.load(Relaxed),
         ),
         (
             "ferrum.key.rate_limited",

@@ -6,8 +6,8 @@
 //! falls back to the local limiters (`REDIS_FAIL_OPEN=true`, the default) or rejects
 //! requests with 503 (`REDIS_FAIL_OPEN=false`).
 //!
-//! The same Redis also holds token usage: a total per key since counting started, and the
-//! usage of the current budget window, so budgets hold for the whole cluster.
+//! The same Redis also holds token usage and spend: totals per key since counting started,
+//! and the usage of the current budget windows, so budgets hold for the whole cluster.
 
 use std::{
     net::IpAddr,
@@ -29,7 +29,7 @@ use crate::{
 
 type IpLimiter = RateLimiter<IpAddr, DefaultKeyedStateStore<IpAddr>, DefaultClock>;
 
-/// Where a key stands against its token budget.
+/// Where a key stands against a budget (tokens, or nanos for a spend budget).
 #[derive(Clone, Copy, Debug)]
 pub struct BudgetState {
     pub limit: u64,
@@ -46,12 +46,36 @@ impl BudgetState {
     }
 }
 
-/// Token totals of a key: prompt, completion, and usage in the current budget window.
+/// Totals of a key: tokens, spend in nanos, and usage of the current budget windows.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KeyUsage {
     pub prompt: u64,
     pub completion: u64,
+    pub spend: u64,
     pub window_used: Option<u64>,
+    pub spend_window_used: Option<u64>,
+}
+
+/// The two kinds of budget windows kept in Redis.
+#[derive(Clone, Copy)]
+enum Kind {
+    Tokens,
+    Spend,
+}
+
+impl Kind {
+    fn prefix(self) -> &'static str {
+        match self {
+            Kind::Tokens => "tokens",
+            Kind::Spend => "spend",
+        }
+    }
+    fn what(self) -> &'static str {
+        match self {
+            Kind::Tokens => "token budget",
+            Kind::Spend => "spend budget",
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -224,12 +248,44 @@ impl Limits {
         }
     }
 
-    fn window_key(&self, key: &str, w: &Window) -> String {
-        format!("{}tokens:{key}:{}", self.prefix, w.redis_suffix())
+    fn window_key(&self, kind: Kind, key: &str, w: &Window) -> String {
+        format!(
+            "{}{}:{key}:{}",
+            self.prefix,
+            kind.prefix(),
+            w.redis_suffix()
+        )
     }
 
     fn usage_key(&self, key: &str) -> String {
         format!("{}usage:{key}", self.prefix)
+    }
+
+    /// Usage of a budget window: from Redis when it is used, otherwise this instance's.
+    /// `Err` when Redis is down and the configuration says to fail closed.
+    async fn window_used(
+        &self,
+        kind: Kind,
+        key: &KeyEntry,
+        window: &Window,
+        local: u64,
+    ) -> Result<u64, ()> {
+        if self.redis_configured {
+            if let Some(mut conn) = self.redis() {
+                let mut cmd = redis::cmd("GET");
+                cmd.arg(self.window_key(kind, &key.name, window));
+                let get = cmd.query_async::<Option<u64>>(&mut conn);
+                match tokio::time::timeout(REDIS_TIMEOUT, get).await {
+                    Ok(Ok(n)) => return Ok(n.unwrap_or(0)),
+                    Ok(Err(e)) => self.report(kind.what(), Some(e)),
+                    Err(_) => self.report(kind.what(), None),
+                }
+            }
+            if !self.fail_open {
+                return Err(());
+            }
+        }
+        Ok(local)
     }
 
     /// The key's token budget and how much of it is used. `Err` when Redis is down and
@@ -239,41 +295,53 @@ impl Limits {
             return Ok(None);
         };
         let window = b.period.window(budget::now());
-        let state = |used| BudgetState {
+        let local = key.stats.budget_used.get(&window);
+        let used = self.window_used(Kind::Tokens, key, &window, local).await?;
+        Ok(Some(BudgetState {
             limit: b.tokens,
             used,
             window,
-        };
-        if self.redis_configured {
-            if let Some(mut conn) = self.redis() {
-                let k = self.window_key(&key.name, &window);
-                let mut cmd = redis::cmd("GET");
-                cmd.arg(&k);
-                let get = cmd.query_async::<Option<u64>>(&mut conn);
-                match tokio::time::timeout(REDIS_TIMEOUT, get).await {
-                    Ok(Ok(n)) => return Ok(Some(state(n.unwrap_or(0)))),
-                    Ok(Err(e)) => self.report("token budget", Some(e)),
-                    Err(_) => self.report("token budget", None),
-                }
-            }
-            if !self.fail_open {
-                return Err(());
-            }
-        }
-        Ok(Some(state(key.stats.budget_used.get(&window))))
+        }))
     }
 
-    /// Adds the tokens of a finished response to the key's budget window, locally and in
-    /// Redis, and to its cluster-wide totals. Never waits for Redis.
-    pub fn record_tokens(self: &Arc<Self>, key: &KeyEntry, prompt: u64, completion: u64) {
+    /// The key's spend budget and how much of it is used, in nanos.
+    pub async fn spend_budget(&self, key: &KeyEntry) -> Result<Option<BudgetState>, ()> {
+        let Some(b) = key.spend_budget else {
+            return Ok(None);
+        };
+        let window = b.period.window(budget::now());
+        let local = key.stats.spend_used.get(&window);
+        let used = self.window_used(Kind::Spend, key, &window, local).await?;
+        Ok(Some(BudgetState {
+            limit: b.nanos,
+            used,
+            window,
+        }))
+    }
+
+    /// Adds the tokens and the cost (in nanos, when the model has a price) of a finished
+    /// response to the key's budget windows, locally and in Redis, and to its cluster-wide
+    /// totals. Never waits for Redis.
+    pub fn record_usage(
+        self: &Arc<Self>,
+        key: &KeyEntry,
+        prompt: u64,
+        completion: u64,
+        cost: Option<u64>,
+    ) {
         let total = prompt + completion;
-        if total == 0 {
+        let cost = cost.unwrap_or(0);
+        if total == 0 && cost == 0 {
             return;
         }
         let now = budget::now();
         let window = key.budget.map(|b| b.period.window(now));
         if let Some(w) = &window {
             key.stats.budget_used.add(w, total);
+        }
+        let spend_window = key.spend_budget.map(|b| b.period.window(now));
+        if let Some(w) = &spend_window {
+            key.stats.spend_used.add(w, cost);
         }
         if !self.redis_configured {
             return;
@@ -293,10 +361,19 @@ impl Limits {
                 .ignore()
                 .hincr(&usage, "completion", completion)
                 .ignore();
-            if let Some(w) = window {
-                let k = me.window_key(&name, &w);
+            if cost > 0 {
+                pipe.hincr(&usage, "spend", cost).ignore();
+            }
+            for (kind, w, n) in [
+                (Kind::Tokens, window, total),
+                (Kind::Spend, spend_window, cost),
+            ] {
+                let Some(w) = w.filter(|_| n > 0) else {
+                    continue;
+                };
+                let k = me.window_key(kind, &name, &w);
                 // Keep the window a day past its end so late readers still see it.
-                pipe.incr(&k, total)
+                pipe.incr(&k, n)
                     .ignore()
                     .expire(&k, (w.end.saturating_sub(now) + 86_400) as i64)
                     .ignore();
@@ -311,8 +388,8 @@ impl Limits {
         });
     }
 
-    /// Cluster-wide token totals of these keys, from Redis. `None` when Redis isn't used or
-    /// can't be reached.
+    /// Cluster-wide token and spend totals of these keys, from Redis. `None` when Redis
+    /// isn't used or can't be reached.
     pub async fn cluster_usage(&self, keys: &[KeyEntry]) -> Option<Vec<KeyUsage>> {
         if !self.redis_configured || keys.is_empty() {
             return None;
@@ -320,17 +397,24 @@ impl Limits {
         let mut conn = self.redis()?;
         let now = budget::now();
         let mut pipe = redis::pipe();
+        let none = format!("{}none", self.prefix);
         for k in keys {
             pipe.cmd("HMGET")
                 .arg(self.usage_key(&k.name))
                 .arg("prompt")
-                .arg("completion");
-            match k.budget {
-                Some(b) => pipe
-                    .cmd("GET")
-                    .arg(self.window_key(&k.name, &b.period.window(now))),
-                None => pipe.cmd("EXISTS").arg(format!("{}none", self.prefix)),
-            };
+                .arg("completion")
+                .arg("spend");
+            for (kind, period) in [
+                (Kind::Tokens, k.budget.map(|b| b.period)),
+                (Kind::Spend, k.spend_budget.map(|b| b.period)),
+            ] {
+                match period {
+                    Some(p) => pipe
+                        .cmd("GET")
+                        .arg(self.window_key(kind, &k.name, &p.window(now))),
+                    None => pipe.cmd("EXISTS").arg(&none),
+                };
+            }
         }
         let fut = pipe.query_async::<Vec<redis::Value>>(&mut conn);
         let values = match tokio::time::timeout(Duration::from_secs(1), fut).await {
@@ -347,15 +431,17 @@ impl Limits {
         let num =
             |v: &redis::Value| -> Option<u64> { redis::from_redis_value_ref(v).ok().flatten() };
         let mut out = Vec::with_capacity(keys.len());
-        for (k, pair) in keys.iter().zip(values.chunks(2)) {
-            let (prompt, completion) = match &pair[0] {
-                redis::Value::Array(a) if a.len() == 2 => (num(&a[0]), num(&a[1])),
-                _ => (None, None),
+        for (k, row) in keys.iter().zip(values.chunks(3)) {
+            let (prompt, completion, spend) = match &row[0] {
+                redis::Value::Array(a) if a.len() == 3 => (num(&a[0]), num(&a[1]), num(&a[2])),
+                _ => (None, None, None),
             };
             out.push(KeyUsage {
                 prompt: prompt.unwrap_or(0),
                 completion: completion.unwrap_or(0),
-                window_used: k.budget.map(|_| num(&pair[1]).unwrap_or(0)),
+                spend: spend.unwrap_or(0),
+                window_used: k.budget.map(|_| num(&row[1]).unwrap_or(0)),
+                spend_window_used: k.spend_budget.map(|_| num(&row[2]).unwrap_or(0)),
             });
         }
         Some(out)
