@@ -5,6 +5,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+
+- **Dependencies.** axum 0.8, tower 0.5, tower-http 0.6, governor 0.10 and sha2 0.11. The `/v1/*` route uses the
+  axum 0.8 wildcard syntax, and a request that times out still gets `408`. No change in behaviour or configuration.
+
+### Fixed
+
+- **Documentation site.** The site was not published for 0.5.0 because GitHub Pages was off for the repository. It is
+  back, and the development guide explains how to turn Pages on when the deploy fails with `Not Found`.
+
 ## [0.5.0] - 2026-12-19
 
 The four items of the status board: token budgets per key, token counts shared across the cluster, OTLP over gRPC
