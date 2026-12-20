@@ -71,6 +71,21 @@ Clients keep speaking the OpenAI API. A backend URL that starts with `anthropic+
 `POST /v1/chat/completions` translated to that provider's API, and its answers, streamed or not, are translated back.
 It works in `UPSTREAM_URLS`, `UPSTREAM_URLS_FILE` and model routes, next to ordinary backends.
 
+```mermaid
+sequenceDiagram
+    participant C as OpenAI client
+    participant F as Ferrum
+    participant A as api.anthropic.com
+    C->>F: POST /v1/chat/completions<br/>model claude-sonnet-4-5, stream true
+    F->>F: route claude-* to anthropic+ backend,<br/>OpenAI body to Messages API body
+    F->>A: POST /v1/messages<br/>x-api-key, anthropic-version
+    A-->>F: SSE: message_start, content_block_delta...
+    F-->>C: SSE: chat.completion.chunk...
+    A-->>F: message_delta (stop_reason, usage), message_stop
+    F-->>C: last chunk with finish_reason, usage chunk, [DONE]
+    F->>F: tokens and spend counted for the key
+```
+
 ```text
 # model routes: local models, Claude and Gemini behind one endpoint
 llama*      http://gpu1:8000,http://gpu2:8000

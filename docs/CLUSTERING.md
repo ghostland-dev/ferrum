@@ -3,6 +3,24 @@
 Ferrum instances don't talk to each other and keep no state on disk, so you scale by running more of them behind a
 load balancer. This page covers what is shared, what isn't, and how to roll out changes without dropping requests.
 
+```mermaid
+flowchart LR
+    clients(["Clients"]) --> lb["Load balancer<br/>checks /readyz"]
+    lb --> f1["Ferrum 1"] & f2["Ferrum 2"] & f3["Ferrum 3"]
+    subgraph shared ["Shared by all instances"]
+        redis[("Redis<br/>limits, budgets,<br/>usage, certificates")]
+        files[/"ConfigMap and Secret<br/>keys, backends,<br/>routes, prices"/]
+    end
+    subgraph upstream ["Backends"]
+        gpus["GPU servers<br/>vLLM, Ollama..."]
+        cloud["Anthropic, Gemini<br/>(anthropic+, gemini+)"]
+    end
+    f1 & f2 & f3 <--> shared
+    f1 & f2 & f3 --> upstream
+```
+
+Prometheus scrapes `/metrics` on every instance, and each exports its own traces and metrics over OTLP.
+
 ## What each instance does on its own
 
 | Concern | Without Redis | With `REDIS_URL` |
@@ -15,6 +33,7 @@ load balancer. This page covers what is shared, what isn't, and how to roll out 
 | Keys, backends, model routes | Read from the environment and files on each instance | Same; distribute the files with a ConfigMap, Secret or config management |
 | Token counters | Per instance | Prometheus counters per instance; `/_ferrum/usage` shows cluster totals kept in Redis |
 | Token budgets (`tokens=`) | Per instance: with N instances a key can use up to N × its budget | Shared: the budget applies to the whole cluster |
+| Spend and spend budgets (`spend=`) | Per instance, like token budgets | Shared: totals in Redis, budgets apply to the whole cluster |
 | Automatic certificates | One instance only (TLS-ALPN-01), or each instance orders its own (DNS-01) | With `ACME_CHALLENGE=dns-01` and `ACME_STORE=redis`: one certificate for the cluster |
 | Traces | Each instance exports its own spans | Same; spans of one request share a trace id across instances and backends |
 
@@ -43,6 +62,61 @@ REDIS_URL=redis://redis.internal:6379 RATE_LIMIT_RPS=20 KEY_RATE_LIMIT_RPM=600 .
   `MODEL_PRICES_FILE`), otherwise they price the same answers differently.
 
 Any Redis-compatible server works (Redis, Valkey, KeyDB, managed services such as ElastiCache or Memorystore).
+
+### What Ferrum keeps in Redis
+
+Every key starts with `REDIS_PREFIX` (`ferrum:` by default). Nothing else is stored, and every counter expires on its
+own except the usage totals and the certificate store.
+
+```mermaid
+erDiagram
+    direction LR
+    IP_WINDOW {
+        key name "ip:IP:SECOND"
+        int value "requests in that second"
+        ttl expiry "2 s"
+    }
+    KEY_WINDOW {
+        key name "key:NAME:MINUTE"
+        int value "requests in that minute"
+        ttl expiry "120 s"
+    }
+    TOKEN_WINDOW {
+        key name "tokens:NAME:PERIOD:ID"
+        int value "tokens in the budget window"
+        ttl expiry "end of window + 1 day"
+    }
+    SPEND_WINDOW {
+        key name "spend:NAME:PERIOD:ID"
+        int value "nanos of currency in the window"
+        ttl expiry "end of window + 1 day"
+    }
+    USAGE {
+        key name "usage:NAME (hash)"
+        int prompt "since counting started"
+        int completion "since counting started"
+        int spend "nanos of currency"
+    }
+    ACME_LOCK {
+        key name "acme:lock:ID"
+        string owner "instance holding the order"
+        ttl expiry "10 min"
+    }
+    ACME_STORE {
+        key name "acme:FILE"
+        bytes value "certificate, private key, ACME account"
+    }
+    CLIENT_IP ||--o{ IP_WINDOW : "IP limit"
+    API_KEY ||--o{ KEY_WINDOW : "quota"
+    API_KEY ||--o{ TOKEN_WINDOW : "token budget"
+    API_KEY ||--o{ SPEND_WINDOW : "spend budget"
+    API_KEY ||--|| USAGE : "totals"
+    CERTIFICATE ||--o| ACME_LOCK : "while ordering"
+    CERTIFICATE ||--|{ ACME_STORE : "stored as"
+```
+
+`PERIOD` is `hour`, `day`, `week` or `month` and `ID` the number of the window, so a new window starts from zero
+without anything being deleted. Delete `usage:NAME` to reset a key's totals.
 
 ## Health and readiness
 
@@ -90,6 +164,29 @@ instances also share the certificate:
 ACME_DOMAINS='*.ai.example.com,ai.example.com' ACME_CHALLENGE=dns-01 \
 ACME_DNS_PROVIDER=cloudflare CLOUDFLARE_API_TOKEN=... \
 ACME_STORE=redis REDIS_URL=rediss://:password@redis.internal:6380 ./ferrum
+```
+
+```mermaid
+sequenceDiagram
+    participant A as Ferrum A
+    participant B as Ferrum B
+    participant R as Redis
+    participant CA as Let's Encrypt
+    participant DNS as DNS provider
+    A->>R: certificate in acme:*? none
+    A->>R: SET acme:lock:ID NX EX 600
+    R-->>A: OK, A orders
+    B->>R: SET acme:lock:ID NX
+    R-->>B: taken, B waits
+    A->>CA: new order
+    CA-->>A: DNS-01 challenge
+    A->>DNS: TXT _acme-challenge record
+    CA->>DNS: checks the record
+    A->>CA: finalize
+    CA-->>A: certificate
+    A->>DNS: remove TXT record
+    A->>R: release lock, store certificate and key
+    B->>R: load certificate (checked every 10 s)
 ```
 
 * The instance that finds no valid certificate takes a lock in Redis (`ferrum:acme:lock:<id>`, expires after 10
