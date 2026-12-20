@@ -40,6 +40,14 @@ site, mount it on `/public`.
 
 To build it yourself: `docker build -t ferrum .`
 
+For Claude or Gemini behind the same endpoint, add the routes and provider keys, and prices if you want spend:
+
+```bash
+  -e MODEL_ROUTES="claude-* anthropic+https://api.anthropic.com" \
+  -e ANTHROPIC_API_KEY=sk-ant-... \
+  -e MODEL_PRICES="claude-sonnet-* 3 15; llama* 0 0" \
+```
+
 ## Docker Compose
 
 ```bash
@@ -50,7 +58,9 @@ docker compose exec ollama ollama pull llama3
 
 Only Ferrum publishes a port; Ollama is reachable only through it. Start with `--profile cluster` to add Redis, then
 set `REDIS_URL=redis://redis:6379` and scale with `docker compose up -d --scale ferrum=3` behind your load balancer.
-For an NVIDIA GPU, add a device reservation to the `ollama` service.
+For an NVIDIA GPU, add a device reservation to the `ollama` service. The Compose file also passes `MODEL_ROUTES`,
+`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `MODEL_PRICES` and `KEY_SPEND_BUDGET` from your shell or a `.env` file, so
+cloud models and spend tracking need no edit to it.
 
 ## systemd
 
@@ -65,8 +75,9 @@ sudo systemctl enable --now ferrum
 ```
 
 The unit validates the configuration before starting (`ExecStartPre=ferrum --check-config`), applies systemd's
-sandboxing options, and maps `systemctl reload ferrum` to `SIGHUP`, which reloads the keys, the backend list and the
-certificate without dropping connections.
+sandboxing options, and maps `systemctl reload ferrum` to `SIGHUP`, which reloads the keys, the backend list, the
+model routes, the price table and the certificate without dropping connections. Put `ANTHROPIC_API_KEY` and
+`GEMINI_API_KEY` in `/etc/ferrum/ferrum.env`, which only root and the `ferrum` group can read.
 
 ## Kubernetes
 
@@ -80,6 +91,8 @@ kubectl create secret generic ferrum-keys \
   --from-file=keys=./keys \
   --from-literal=admin-keys="$(openssl rand -hex 32)" \
   --from-literal=redis-url="redis://:password@redis:6379"
+#    optional, for anthropic+ and gemini+ backends:
+#    --from-literal=anthropic-api-key=sk-ant-... --from-literal=gemini-api-key=...
 # 3. Deploy
 kubectl apply -k deploy/kubernetes
 ```
@@ -97,6 +110,22 @@ helm install ferrum deploy/helm/ferrum \
   --set backends='{http://vllm-0:8000,http://vllm-1:8000}' \
   --set autoscaling.enabled=true
 ```
+
+Cloud models and prices go in the values too; prices are quoted so YAML keeps them as written:
+
+```yaml
+modelRoutes:
+  - { pattern: "claude-*", backends: [anthropic+https://api.anthropic.com] }
+modelPrices:
+  - { pattern: "claude-sonnet-*", input: "3", output: "15" }
+env:
+  KEY_SPEND_BUDGET: 50/month
+keys:
+  existingSecret: ferrum-keys   # with an anthropic-api-key entry
+```
+
+If your cluster restricts egress, allow the pods to reach `api.anthropic.com` and
+`generativelanguage.googleapis.com` on port 443.
 
 See [`values.yaml`](../deploy/helm/ferrum/values.yaml) for every option, including the Prometheus Operator
 `ServiceMonitor`. For behaviour across replicas (shared limits, rolling updates, readiness), read
@@ -194,7 +223,9 @@ network policy). Configure the health check on `/readyz` and raise the idle time
 Scrape `/metrics` with an admin key and load the alert rules from
 [`deploy/prometheus/alerts.yml`](../deploy/prometheus/alerts.yml). For traces, set
 `OTEL_EXPORTER_OTLP_ENDPOINT` to your OpenTelemetry collector (for example `http://otel-collector.observability:4318`
-in Kubernetes). Details in [Observability](OBSERVABILITY.md).
+in Kubernetes). With prices set, `ferrum_key_spend_total` and `ferrum_route_spend_total` give spend per key and
+route, and the `FerrumUnpricedResponses` alert tells you when a model has no price. Details in
+[Observability](OBSERVABILITY.md).
 
 ## System tuning
 
@@ -206,3 +237,13 @@ in Kubernetes). Details in [Observability](OBSERVABILITY.md).
 
 Read the [changelog](../CHANGELOG.md) before upgrading: breaking changes are listed under each version. With 2 or more
 replicas and the drain settings above, a rolling update drops no request.
+
+### From 0.5 to 0.6
+
+No breaking change; spend tracking and translation stay off until configured. Things to know:
+
+* `/_ferrum/stats` and `/_ferrum/usage` have new fields (`spend`, `currency`, `spend_budget`, `provider`…), added
+  after the existing ones. Parsers that read JSON by key are unaffected.
+* The Helm chart now always sets `MODEL_PRICES_FILE` (empty unless `modelPrices` is set) and reads the optional
+  `anthropic-api-key` and `gemini-api-key` entries of the keys Secret.
+* Give every replica the same price table, or spend budgets shared through Redis are charged at different prices.

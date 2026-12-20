@@ -217,6 +217,7 @@ Before deploying, `ferrum --check-config` validates your settings and warns abou
 | `/readyz` | public | Readiness: `503` while draining or with no backend available |
 | `/_ferrum` | public page, data needs a key | Dashboard |
 | `/_ferrum/stats` | admin key | JSON statistics |
+| `/_ferrum/usage` | admin key | Tokens, spend and budgets per key, for the whole cluster with Redis |
 | `/metrics` | admin key | Prometheus metrics |
 
 Full reference: [HTTP API](docs/API.md).
@@ -242,6 +243,17 @@ const res = await fetch("/v1/chat/completions", {
   body: JSON.stringify({ model: "llama3", stream: true, messages }),
 });
 for await (const chunk of res.body) render(new TextDecoder().decode(chunk));
+```
+
+The same code reaches Claude or Gemini when a [model route](docs/CONFIGURATION.md#anthropic-and-gemini-backends)
+sends that model to an `anthropic+` or `gemini+` backend: only `model` changes.
+```python
+client.chat.completions.create(model="claude-sonnet-4-5", messages=[{"role": "user", "content": "Hello"}])
+```
+
+**Tokens and spend per key** (admin key)
+```bash
+curl -s -H "Authorization: Bearer $ADMIN_KEY" http://localhost:8080/_ferrum/usage
 ```
 
 > A key in JavaScript served to the public is a public key. Call Ferrum from your own backend, or see

@@ -13,6 +13,12 @@ services:
       HEALTH_CHECK_INTERVAL_SECS: "10"
       REDIS_URL: ${REDIS_URL:-}
       DRAIN_SECS: "5"
+      # Optional: Claude and Gemini behind the same endpoint, and spend tracking (see docs/CONFIGURATION.md)
+      MODEL_ROUTES: ${MODEL_ROUTES:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      MODEL_PRICES: ${MODEL_PRICES:-}
+      KEY_SPEND_BUDGET: ${KEY_SPEND_BUDGET:-}
     volumes: ["./public:/public:ro"]
     depends_on: [ollama]
     read_only: true
