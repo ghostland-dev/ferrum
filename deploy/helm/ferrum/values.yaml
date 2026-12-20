@@ -16,6 +16,23 @@ modelRoutes: []
 #    backends: [http://vllm-70b-0:8000, http://vllm-70b-1:8000]
 #  - pattern: "text-embedding-*"
 #    backends: [http://tei:8080]
+#  - pattern: "claude-*"
+#    backends: [anthropic+https://api.anthropic.com]   # translated, needs keys.anthropicApiKey
+#  - pattern: "gemini-*"
+#    backends: [gemini+https://generativelanguage.googleapis.com]
+
+# Prices per million tokens for spend tracking, reloaded live. Empty: spend is not tracked.
+# Set PRICE_CURRENCY in env if they are not in USD. Quote prices so YAML keeps them as written.
+modelPrices: []
+#  - pattern: "claude-sonnet-*"
+#    input: "3"
+#    output: "15"
+#  - pattern: "gemini-2.5-flash"
+#    input: "0.30"
+#    output: "2.50"
+#  - pattern: "llama*"
+#    input: "0"
+#    output: "0"
 
 # Extra environment variables, see docs/CONFIGURATION.md
 env:
@@ -27,6 +44,8 @@ env:
   RATE_LIMIT_RPS: "20"
   # MODEL_ROUTES_STRICT: "true"
   # KEY_TOKEN_BUDGET: 2m/month
+  # KEY_SPEND_BUDGET: 20/month
+  # PRICE_CURRENCY: EUR
   # OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector.observability:4317
   # OTEL_EXPORTER_OTLP_PROTOCOL: grpc
   # OTEL_METRICS_EXPORTER: otlp
@@ -40,12 +59,15 @@ env:
 
 keys:
   # Name of an existing Secret with the entries `keys` (API_KEYS_FILE content),
-  # `admin-keys` and optionally `redis-url`. Recommended for production.
+  # `admin-keys` and optionally `redis-url`, `anthropic-api-key` and `gemini-api-key`.
+  # Recommended for production.
   existingSecret: ""
   # Used only when existingSecret is empty. Prefer sha256: hashes (ferrum hash-key).
   file: ""
   adminKeys: ""
   redisUrl: ""
+  anthropicApiKey: ""
+  geminiApiKey: ""
 
 drain:
   drainSeconds: 10
