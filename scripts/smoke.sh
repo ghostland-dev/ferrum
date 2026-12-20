@@ -135,6 +135,7 @@ check "burst of 120 requests → some 429" 'echo "$RES" | grep -q 429'
 
 echo "Token usage"
 mval() { curl -s -H "Authorization: Bearer $ADMIN_KEY" $URL/metrics | awk -v k="$1" '$1==k {print $2}'; }
+sleep 1.1 # let the per-IP window of the burst above end
 P0=$(mval 'ferrum_key_prompt_tokens_total{key="bob"}'); C0=$(mval 'ferrum_key_completion_tokens_total{key="bob"}')
 post $BOB_KEY > /dev/null; sleep 0.3
 P1=$(mval 'ferrum_key_prompt_tokens_total{key="bob"}'); C1=$(mval 'ferrum_key_completion_tokens_total{key="bob"}')
@@ -198,7 +199,8 @@ check "backend gets a new trace when none comes in" 'curl -s -H "Authorization: 
 check "trace id in the access log" 'grep -q "\"trace_id\":\"$T\"" "$TMP/route.log"'
 sleep 1.5
 check "spans exported to the collector over OTLP" '[ -s "$TMP/otlp" ] && grep -q "$T" "$TMP/otlp"'
-check "service name exported" 'grep -q "$(python3 -c "print(b'ferrum-smoke'.hex())")" "$TMP/otlp"'
+SERVICE_HEX=$(printf ferrum-smoke | od -An -tx1 | tr -d ' \n')
+check "service name exported" 'grep -q "$SERVICE_HEX" "$TMP/otlp"'
 env -i PATH="$PATH" BIND=127.0.0.1:18085 API_KEYS=$USER_KEY UPSTREAM_URLS=http://127.0.0.1:19101 \
   MODEL_ROUTES="big* http://127.0.0.1:19102" MODEL_ROUTES_STRICT=true "$BIN" > "$TMP/strict.log" 2>&1 & PIDS+=($!)
 wait_up http://127.0.0.1:18085
