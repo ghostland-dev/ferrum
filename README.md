@@ -48,6 +48,8 @@ Point it at your models and your `public/` folder and it is ready for production
 | **Zero-downtime operations** | Keys, backend list and TLS certificate reload without restart; an invalid file is refused and the old one stays. `SIGTERM` drains traffic before closing. |
 | **Routing by model name** | One endpoint, several pools: send `llama3.1:70b` to your GPU servers and `text-embedding-*` to CPU servers, each with its own balancing and failover. |
 | **Token usage and budgets per key** | Prompt and completion tokens read from the backends' own answers (OpenAI, Ollama and Anthropic formats), counted per key, backend and route. Give a key `tokens=2m/month` and it is refused with an OpenAI-style `429` once it has used them; with Redis, the budget holds across the cluster. |
+| **Spend in money, and money budgets** | Give your prices per million tokens in `MODEL_PRICES` and Ferrum turns every answer's tokens into a cost, per key and per route, in your currency. Give a key `spend=20/month` and it is refused once it has spent that; with Redis, across the cluster. |
+| **Claude and Gemini behind the OpenAI API** | Write a backend as `anthropic+https://api.anthropic.com` or `gemini+https://generativelanguage.googleapis.com` and OpenAI clients call `/v1/chat/completions` as usual: messages, images, tools and streaming are translated both ways, and errors come back in the OpenAI shape. |
 | **Native HTTPS, certificates included** | TLS 1.2 and 1.3 with HTTP/2 through rustls, post-quantum key exchange offered first. Bring your certificate, or let Ferrum get and renew one from Let's Encrypt, including wildcard certificates through DNS-01 (Cloudflare or your own script), shared by a whole cluster through Redis. |
 | **Observability included** | Prometheus metrics with latency histograms, OpenTelemetry traces and metrics over OTLP (HTTP or gRPC) from the edge to the model server, JSON access logs with request and trace ids, a live dashboard. |
 | **Zero-buffer streaming** | Responses are relayed as they arrive and tagged `x-accel-buffering: no`, so a proxy in front won't hold tokens back. |
@@ -55,7 +57,7 @@ Point it at your models and your `public/` folder and it is ready for production
 
 ### How it compares
 
-Built-in features without third-party plugins, as of Ferrum 0.5. ✅ built in, ◐ possible with extra configuration,
+Built-in features without third-party plugins, as of Ferrum 0.6. ✅ built in, ◐ possible with extra configuration,
 modules, paid editions or plugins, ✗ not provided.
 
 | | **Ferrum** | nginx | Caddy | LiteLLM proxy | Ollama alone |
@@ -78,14 +80,17 @@ modules, paid editions or plugins, ✗ not provided.
 | Prometheus metrics | ✅ | ◐ | ✅ | ◐ | ✗ |
 | OpenTelemetry traces | ✅ | ◐ | ✅ | ✅ | ✗ |
 | Built-in dashboard | ✅ | ✗ | ✗ | ✅ | ✗ |
-| Spend tracking in money | ✗ | ✗ | ✗ | ✅ | ✗ |
-| Translation between provider APIs | ✗ | ✗ | ✗ | ✅ | ✗ |
+| Spend tracking in money | ✅ | ✗ | ✗ | ✅ | ✗ |
+| Money budgets per key | ✅ | ✗ | ✗ | ✅ | ✗ |
+| Translation between provider APIs | ◐ | ✗ | ✗ | ✅ | ✗ |
 | Single binary, no runtime | ✅ | ✅ | ✅ | ✗ | ✅ |
 
-**When to pick something else:** for spend tracking in money or one API over dozens of cloud providers, use
-LiteLLM. Ferrum counts and limits tokens but doesn't price them. For DNS-01 with a provider other than Cloudflare you
-write a small hook script; cert-manager supports many more providers out of the box. Ferrum is a pass-through gateway
-for OpenAI-compatible backends, not a translation layer.
+◐ for translation: Ferrum translates the OpenAI chat API to Anthropic and Gemini, the two big APIs that aren't
+OpenAI-compatible; other endpoints (embeddings, images, audio) go only to OpenAI-compatible backends.
+
+**When to pick something else:** for one API over dozens of cloud providers, or a price list maintained for you,
+use LiteLLM. Ferrum prices tokens with the prices you give it in `MODEL_PRICES`. For DNS-01 with a provider other than
+Cloudflare you write a small hook script; cert-manager supports many more providers out of the box.
 
 ## Use cases
 
@@ -125,20 +130,33 @@ MODEL_ROUTES_STRICT=true ./ferrum
 </details>
 
 <details>
-<summary><b>4. Give every team its own key and quota</b></summary>
+<summary><b>4. Local models and Claude or Gemini behind one OpenAI endpoint</b></summary>
+
+Keep your local models for everyday traffic and send the big ones to the cloud, with every client speaking OpenAI.
+Ferrum translates requests and streams for Anthropic and Gemini, prices each answer and stops a key at its budget.
+```bash
+UPSTREAM_URLS=http://ollama:11434 \
+MODEL_ROUTES="claude-* anthropic+https://api.anthropic.com; gemini-* gemini+https://generativelanguage.googleapis.com" \
+ANTHROPIC_API_KEY=sk-ant-... GEMINI_API_KEY=... \
+MODEL_PRICES="claude-sonnet-* 3 15; gemini-2.5-flash 0.30 2.50; llama* 0 0" KEY_SPEND_BUDGET=50/month ./ferrum
+```
+</details>
+
+<details>
+<summary><b>5. Give every team its own key and quota</b></summary>
 
 Ollama and most model servers have no authentication. Put Ferrum in front: each team or service gets a named key and
 a quota, you see who uses how many tokens in Grafana, and you can revoke a key without a restart.
 ```text
 # /etc/ferrum/keys
 web-app      sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08   rpm=600
-data-team    sha256:60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752   rpm=120
+data-team    sha256:60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752   rpm=120 tokens=2m/month spend=40/month
 prometheus   sha256:fd61a03af4f77d870fc21e05e7e80678095c92d808cfb3b5c279ee04c74aca13   role=admin
 ```
 </details>
 
 <details>
-<summary><b>5. Run it as a highly available cluster</b></summary>
+<summary><b>6. Run it as a highly available cluster</b></summary>
 
 Three or more replicas behind a load balancer, limits shared through Redis, rolling updates without dropped requests.
 ```bash
@@ -151,7 +169,7 @@ See [Clustering](docs/CLUSTERING.md).
 </details>
 
 <details>
-<summary><b>6. A hardened static server with automatic HTTPS</b></summary>
+<summary><b>7. A hardened static server with automatic HTTPS</b></summary>
 
 No AI at all? Ferrum is still a fast static and SPA server with gzip, brotli and zstd, precompressed files, strict
 security headers, and certificates from Let's Encrypt renewed on their own.
@@ -250,6 +268,8 @@ always listed in the [changelog](CHANGELOG.md).
 | ✅ Available | OpenTelemetry traces and metrics from the edge to the model server (OTLP over HTTP or gRPC, W3C trace context) |
 | ✅ Available | Automatic certificates (ACME): TLS-ALPN-01, and DNS-01 with Cloudflare or a hook, wildcards included |
 | ✅ Available | Token budgets per key (hour, day, week, month), token counts and certificates shared across the cluster through Redis |
+| ✅ Available | Spend in money per key and route from your price table, money budgets per key, shared through Redis |
+| ✅ Available | Translation of the OpenAI chat API to Anthropic and Gemini, streaming and tools included |
 | 🔨 Next up | More built-in DNS providers for DNS-01 (Route 53, RFC 2136) |
 | 🗓️ Planned | Token budgets per model route, and a warning metric when a key nears its budget |
 

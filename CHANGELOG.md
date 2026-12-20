@@ -5,6 +5,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+The two features of the comparison table Ferrum lacked: spend tracking in money, and translation between provider
+APIs. No breaking change: both are off until you configure them.
+
+### Added
+
+- **Spend in money.** `MODEL_PRICES` (or `MODEL_PRICES_FILE`, reloaded live) gives input and output prices per
+  million tokens per model name or prefix, in `PRICE_CURRENCY`. Each answer's tokens are priced for the request's
+  model and added to the key and the route. Amounts are integers in 10⁻⁹ of the currency, so totals never drift.
+- **Money budgets per key.** `spend=AMOUNT/period` in the keys file, or `KEY_SPEND_BUDGET` as the default for user
+  keys. Once spent, the key gets `429` with `x-ratelimit-scope: spend` and the OpenAI code `spend_budget_exceeded`
+  until the window ends. With `REDIS_URL` the budget and the spend totals hold across the cluster.
+- **Anthropic and Gemini behind the OpenAI API.** A backend URL starting with `anthropic+` or `gemini+` receives
+  `/v1/chat/completions` translated to the Messages or Gemini API, with `ANTHROPIC_API_KEY` or `GEMINI_API_KEY`.
+  Messages, images, tools and tool choice, streaming (with the usage chunk on request), finish reasons, usage and
+  errors are translated both ways. Other endpoints skip these backends (`404 unsupported_endpoint` when nothing else
+  can serve them), and a request that can't be translated gets `400 translation_failed`. `TRANSLATE_MAX_TOKENS` sets
+  Anthropic's required `max_tokens` when the client sends none.
+- Spend in `/_ferrum/stats`, `/_ferrum/usage` (with the spend budget window), the dashboard, and the metrics
+  `ferrum_key_spend_total`, `ferrum_route_spend_total`, `ferrum_key_spend_budget_exceeded_total` and
+  `ferrum_unpriced_responses_total`, plus the OTLP instruments `ferrum.key.spend` and `ferrum.route.spend` and the span
+  attributes `ferrum.provider` and `ferrum.cost`. New alert `FerrumUnpricedResponses`.
+- `--check-config` and start-up warn about a spend budget without prices and about a provider backend without its
+  key. The Helm chart takes `modelPrices`, `keys.anthropicApiKey` and `keys.geminiApiKey`; the configuration generator
+  on the website knows the new settings.
+- Tests: unit tests for prices, money budgets and both translations (requests, answers, streams fed in small pieces,
+  errors), and end-to-end tests against a fake Anthropic and Gemini server, with spend budgets shared through Redis.
+
 ### Changed
 
 - **Dependencies.** axum 0.8, tower 0.5, tower-http 0.6, governor 0.10 and sha2 0.11. The `/v1/*` route uses the
@@ -12,6 +39,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Fixed
 
+- The configuration generator on the website said wildcard domains need a DNS challenge "which Ferrum doesn't do";
+  it now points to `ACME_CHALLENGE=dns-01`.
 - **Documentation site.** The site was not published for 0.5.0 because GitHub Pages was off for the repository. It is
   back, and the development guide explains how to turn Pages on when the deploy fails with `Not Found`.
 

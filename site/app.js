@@ -273,8 +273,8 @@
   /* ───────── configuration generator ───────── */
   const form = $("#cfg");
   const DEF = { BIND: "0.0.0.0:8080", PUBLIC_DIR: "public", RATE_LIMIT_RPS: "20", BACKEND_COOLDOWN_SECS: "10", MAX_CONCURRENCY: "1024", MAX_BODY_BYTES: "10485760", RUST_LOG: "info", TRUST_PROXY: "false",
-    LB_STRATEGY: "round_robin", HEALTH_CHECK_INTERVAL_SECS: "0", HEALTH_CHECK_PATH: "/", KEY_RATE_LIMIT_RPM: "0", DRAIN_SECS: "0", LOG_FORMAT: "text", OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf" };
-  const SECRET = ["API_KEYS", "ADMIN_KEYS", "UPSTREAM_API_KEY", "REDIS_URL"];
+    LB_STRATEGY: "round_robin", HEALTH_CHECK_INTERVAL_SECS: "0", HEALTH_CHECK_PATH: "/", KEY_RATE_LIMIT_RPM: "0", DRAIN_SECS: "0", LOG_FORMAT: "text", OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf", PRICE_CURRENCY: "USD" };
+  const SECRET = ["API_KEYS", "ADMIN_KEYS", "UPSTREAM_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "REDIS_URL"];
   const lines = (s) => s.split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
   const num = (f, k, min, d) => String(Math.max(min, Number.isFinite(+f.get(k)) && f.get(k) !== "" ? Math.floor(+f.get(k)) : d));
   function readCfg() {
@@ -294,6 +294,11 @@
       KEY_TOKEN_BUDGET: t("KEY_TOKEN_BUDGET"),
       REDIS_URL: t("REDIS_URL"),
       MODEL_ROUTES: (f.get("MODEL_ROUTES") || "").split("\n").map((x) => x.trim()).filter(Boolean).join("; "),
+      MODEL_PRICES: (f.get("MODEL_PRICES") || "").split("\n").map((x) => x.trim()).filter(Boolean).join("; "),
+      PRICE_CURRENCY: (t("PRICE_CURRENCY") || "USD").toUpperCase(),
+      KEY_SPEND_BUDGET: t("KEY_SPEND_BUDGET"),
+      ANTHROPIC_API_KEY: t("ANTHROPIC_API_KEY"),
+      GEMINI_API_KEY: t("GEMINI_API_KEY"),
       ACME_DOMAINS: lines(t("ACME_DOMAINS")).join(","),
       OTEL_EXPORTER_OTLP_ENDPOINT: t("OTEL_EXPORTER_OTLP_ENDPOINT"),
       OTEL_EXPORTER_OTLP_PROTOCOL: t("OTEL_EXPORTER_OTLP_ENDPOINT") ? f.get("OTEL_EXPORTER_OTLP_PROTOCOL") : "",
@@ -310,8 +315,8 @@
       RUST_LOG: f.get("RUST_LOG"),
     };
   }
-  const order = ["BIND", "PUBLIC_DIR", "ACME_DOMAINS", "TLS_CERT_FILE", "TLS_KEY_FILE", "UPSTREAM_URLS", "UPSTREAM_API_KEY", "MODEL_ROUTES", "LB_STRATEGY", "BACKEND_COOLDOWN_SECS", "HEALTH_CHECK_INTERVAL_SECS", "HEALTH_CHECK_PATH",
-    "API_KEYS", "ADMIN_KEYS", "KEY_RATE_LIMIT_RPM", "KEY_TOKEN_BUDGET", "RATE_LIMIT_RPS", "TRUST_PROXY", "REDIS_URL", "MAX_CONCURRENCY", "MAX_BODY_BYTES", "DRAIN_SECS", "LOG_FORMAT", "RUST_LOG", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL", "OTEL_METRICS_EXPORTER"];
+  const order = ["BIND", "PUBLIC_DIR", "ACME_DOMAINS", "TLS_CERT_FILE", "TLS_KEY_FILE", "UPSTREAM_URLS", "UPSTREAM_API_KEY", "MODEL_ROUTES", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "MODEL_PRICES", "PRICE_CURRENCY", "LB_STRATEGY", "BACKEND_COOLDOWN_SECS", "HEALTH_CHECK_INTERVAL_SECS", "HEALTH_CHECK_PATH",
+    "API_KEYS", "ADMIN_KEYS", "KEY_RATE_LIMIT_RPM", "KEY_TOKEN_BUDGET", "KEY_SPEND_BUDGET", "RATE_LIMIT_RPS", "TRUST_PROXY", "REDIS_URL", "MAX_CONCURRENCY", "MAX_BODY_BYTES", "DRAIN_SECS", "LOG_FORMAT", "RUST_LOG", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL", "OTEL_METRICS_EXPORTER"];
   const changed = (v, all = false) => order.filter((k) => v[k] !== "" && (all || k === "UPSTREAM_URLS" || k === "API_KEYS" || v[k] !== DEF[k]));
   const q = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
   const port = (v) => (v.BIND.split(":").pop() || "8080");
@@ -338,13 +343,14 @@
     } },
   ];
   let target = targets[0];
+  const BACKEND = /^((anthropic|gemini|openai)\+)?https?:\/\/./;
   function warnings(v) {
     const w = [];
     const keys = v.API_KEYS ? v.API_KEYS.split(",") : [];
     const admin = v.ADMIN_KEYS ? v.ADMIN_KEYS.split(",") : [];
     const ups = v.UPSTREAM_URLS ? v.UPSTREAM_URLS.split(",") : [];
     if (!ups.length) w.push("No backend: add at least one URL.");
-    else if (ups.some((u) => !/^https?:\/\//.test(u))) w.push("Each backend must start with http:// or https://.");
+    else if (ups.some((u) => !BACKEND.test(u))) w.push("Each backend must start with http:// or https://, optionally after anthropic+ or gemini+.");
     if (!keys.length) w.push("No API key: Ferrum is closed by default, so /v1/* will answer 401 to everyone.");
     if ([...keys, ...admin].some((k) => k.length < 16)) w.push("Keys shorter than 16 characters are refused at start-up. Use openssl rand -hex 32.");
     if (keys.some((k) => admin.includes(k))) w.push("The same key is used as user and admin key: Ferrum refuses this. Use one secret per key.");
@@ -353,7 +359,7 @@
     if (ups.length > 1 && v.HEALTH_CHECK_INTERVAL_SECS === "0") w.push("Health checks are off: a backend that comes back is only retried after its cooldown. Consider 5 to 10 seconds.");
     if (!!v.TLS_CERT_FILE !== !!v.TLS_KEY_FILE) w.push("TLS_CERT_FILE and TLS_KEY_FILE must be set together.");
     if (v.ACME_DOMAINS && (v.TLS_CERT_FILE || v.TLS_KEY_FILE)) w.push("Set either ACME_DOMAINS or TLS_CERT_FILE / TLS_KEY_FILE, not both: Ferrum refuses this.");
-    if (v.ACME_DOMAINS && v.ACME_DOMAINS.split(",").some((d) => d.includes("*"))) w.push("Wildcard domains need a DNS challenge, which Ferrum doesn't do. List each name.");
+    if (v.ACME_DOMAINS && v.ACME_DOMAINS.split(",").some((d) => d.includes("*"))) w.push("Wildcard domains need ACME_CHALLENGE=dns-01 with ACME_DNS_PROVIDER=cloudflare or ACME_DNS_HOOK: add them to the output (see Configuration).");
     if (v.ACME_DOMAINS && port(v) !== "443" && target.label !== "Kubernetes") w.push("The certificate authority connects to port 443: listen on 443 (BIND=0.0.0.0:443) or forward 443 to Ferrum without terminating TLS.");
     if (v.ACME_DOMAINS && ["docker run", "Compose"].includes(target.label)) w.push("Mount a volume on ACME_CACHE_DIR so certificates survive restarts, or Let's Encrypt rate limits will stop you.");
     if (v.MODEL_ROUTES) {
@@ -362,14 +368,26 @@
         if (!urls) { w.push(`Model route "${pat}" has no backend URL.`); continue; }
         if (pat.slice(0, -1).includes("*")) w.push(`Model route "${pat}": a * is only allowed at the end.`);
         if (pat === "default") w.push('"default" is reserved for UPSTREAM_URLS and can\'t be a route pattern.');
-        if (urls.split(",").some((u) => !/^https?:\/\//.test(u))) w.push(`Model route "${pat}": each backend must start with http:// or https://.`);
+        if (urls.split(",").some((u) => !BACKEND.test(u))) w.push(`Model route "${pat}": each backend must start with http:// or https://, optionally after anthropic+ or gemini+.`);
       }
     }
     if (v.OTEL_EXPORTER_OTLP_ENDPOINT && !/^https?:\/\//.test(v.OTEL_EXPORTER_OTLP_ENDPOINT)) w.push("OTEL_EXPORTER_OTLP_ENDPOINT must start with http:// or https://.");
     if (/:4317\b/.test(v.OTEL_EXPORTER_OTLP_ENDPOINT) && v.OTEL_EXPORTER_OTLP_PROTOCOL !== "grpc") w.push("Port 4317 is the collector's gRPC port: choose the grpc protocol, or use port 4318.");
     if (/:4318\b/.test(v.OTEL_EXPORTER_OTLP_ENDPOINT) && v.OTEL_EXPORTER_OTLP_PROTOCOL === "grpc") w.push("Port 4318 is the collector's HTTP port: use 4317 for gRPC.");
     if (v.KEY_TOKEN_BUDGET && v.KEY_TOKEN_BUDGET !== "none" && !/^\d+(\.\d+)?[kKmMgGbB]?\s*\/\s*(hour|day|week|month|h|d|w|m)$/.test(v.KEY_TOKEN_BUDGET)) w.push("KEY_TOKEN_BUDGET looks like 2m/month, 50k/day or 100000/hour.");
-    if (v.KEY_TOKEN_BUDGET && !v.REDIS_URL && ["Kubernetes", "Compose"].includes(target.label)) w.push("Without REDIS_URL each instance counts token budgets on its own: N instances allow up to N times the budget.");
+    const all = `${v.UPSTREAM_URLS} ${v.MODEL_ROUTES}`;
+    if (/(^|[\s,])anthropic\+/.test(all) && !v.ANTHROPIC_API_KEY && !v.UPSTREAM_API_KEY) w.push("An anthropic+ backend without ANTHROPIC_API_KEY: Anthropic will answer 401.");
+    if (/(^|[\s,])gemini\+/.test(all) && !v.GEMINI_API_KEY && !v.UPSTREAM_API_KEY) w.push("A gemini+ backend without GEMINI_API_KEY: Gemini will answer 403.");
+    if (v.MODEL_PRICES) {
+      for (const line of v.MODEL_PRICES.split("; ")) {
+        const p = line.split(/\s+/);
+        if (p.length !== 3 || !p.slice(1).every((x) => /^\d*\.?\d{0,6}$/.test(x) && x !== "" && x !== ".")) w.push(`Price "${line}": write model, input price and output price per million tokens, for example "gpt-4o 2.50 10".`);
+      }
+    }
+    if (!/^[A-Z]{3}$/.test(v.PRICE_CURRENCY)) w.push("PRICE_CURRENCY is a 3-letter code such as USD or EUR.");
+    if (v.KEY_SPEND_BUDGET && v.KEY_SPEND_BUDGET !== "none" && !/^\d*\.?\d+\s*\/\s*(hour|day|week|month|h|d|w|m)$/.test(v.KEY_SPEND_BUDGET)) w.push("KEY_SPEND_BUDGET looks like 20/month or 0.50/day, in the price currency.");
+    if (v.KEY_SPEND_BUDGET && !v.MODEL_PRICES) w.push("A spend budget needs MODEL_PRICES: without prices nothing costs anything.");
+    if ((v.KEY_TOKEN_BUDGET || v.KEY_SPEND_BUDGET) && !v.REDIS_URL && ["Kubernetes", "Compose"].includes(target.label)) w.push("Without REDIS_URL each instance counts budgets on its own: N instances allow up to N times the budget.");
     if (v.TRUST_PROXY === "true" && v.BIND.startsWith("0.0.0.0")) w.push("TRUST_PROXY is on while listening on every interface. Anyone who reaches Ferrum directly can forge X-Forwarded-For. Bind to 127.0.0.1 or firewall the port.");
     if (v.REDIS_URL && !/^(rediss?|unix):\/\//.test(v.REDIS_URL)) w.push("REDIS_URL must start with redis://, rediss:// or unix://.");
     if (target.label === "Kubernetes" && v.DRAIN_SECS === "0") w.push("Set a drain of 5 to 10 seconds so rolling updates drop no request.");
@@ -442,7 +460,7 @@
     ["Routing by model name", "yppy-"], ["Token usage per key", "y--y-"], ["Token budgets per key", "y--y-"],
     ["HTTPS with your certificate", "yyyp-"], ["Automatic certificates (ACME)", "ypy--"], ["Wildcard certificates (DNS-01)", "y-p--"], ["Prometheus metrics", "ypyp-"],
     ["OpenTelemetry traces", "ypyy-"],
-    ["Built-in dashboard", "y--y-"], ["Spend tracking in money", "---y-"], ["Translation between provider APIs", "---y-"],
+    ["Built-in dashboard", "y--y-"], ["Spend tracking in money", "y--y-"], ["Money budgets per key", "y--y-"], ["Translation between provider APIs", "p--y-"],
     ["Single binary, no runtime", "yyy-y"],
   ];
   const sym = { y: ["✓", "y", "built in"], p: ["◐", "p", "with extra configuration, paid editions or plugins"], "-": ["✗", "n", "not provided"] };
@@ -454,7 +472,7 @@
 
   /* ───────── status board ───────── */
   const status = {
-    available: [["Static files and SPA fallback", "gzip, brotli, zstd, precompressed files"], ["Streaming /v1/* proxy", "round-robin, least-connections, failover"], ["Active health checks", "backends taken out and brought back on their own"], ["Keys for teams", "named, hashed, roles, per-key quotas"], ["Cluster-wide limits", "per IP and per key, shared through Redis"], ["Live reload and drain", "keys, backends, routes, certificate; graceful SIGTERM"], ["Native HTTPS", "TLS 1.2 and 1.3, HTTP/2, rustls"], ["Observability", "histograms, per-backend and per-key metrics, JSON logs"], ["Packaging", "static binaries, Docker image, Kubernetes, Helm, alerts"], ["Routing by model name", "exact names and prefixes, strict mode"], ["Token usage per key", "per key, backend and route, from backend answers"], ["Token budgets per key", "hour, day, week or month, OpenAI-style 429"], ["Cluster-wide token counts", "shared through Redis, /_ferrum/usage"], ["OpenTelemetry", "traces and metrics, OTLP over HTTP or gRPC"], ["Automatic certificates", "TLS-ALPN-01, and DNS-01 with wildcards"], ["Certificates for clusters", "one order, shared through Redis"]],
+    available: [["Static files and SPA fallback", "gzip, brotli, zstd, precompressed files"], ["Streaming /v1/* proxy", "round-robin, least-connections, failover"], ["Active health checks", "backends taken out and brought back on their own"], ["Keys for teams", "named, hashed, roles, per-key quotas"], ["Cluster-wide limits", "per IP and per key, shared through Redis"], ["Live reload and drain", "keys, backends, routes, certificate; graceful SIGTERM"], ["Native HTTPS", "TLS 1.2 and 1.3, HTTP/2, rustls"], ["Observability", "histograms, per-backend and per-key metrics, JSON logs"], ["Packaging", "static binaries, Docker image, Kubernetes, Helm, alerts"], ["Routing by model name", "exact names and prefixes, strict mode"], ["Token usage per key", "per key, backend and route, from backend answers"], ["Token budgets per key", "hour, day, week or month, OpenAI-style 429"], ["Cluster-wide token counts", "shared through Redis, /_ferrum/usage"], ["OpenTelemetry", "traces and metrics, OTLP over HTTP or gRPC"], ["Automatic certificates", "TLS-ALPN-01, and DNS-01 with wildcards"], ["Certificates for clusters", "one order, shared through Redis"], ["Spend in money", "per key and route, from your MODEL_PRICES"], ["Money budgets per key", "spend=20/month, shared through Redis"], ["Claude and Gemini", "OpenAI chat API translated, streaming and tools"]],
     next: [["More DNS providers", "Route 53 and RFC 2136 built in"]],
     planned: [["Budgets per model route", "and a metric when a key nears its budget"]],
   };

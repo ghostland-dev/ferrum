@@ -97,16 +97,18 @@ Cargo, GitHub Actions and Docker.
 
 | File | Lines | What to read first |
 |---|---|---|
-| `src/main.rs` | ~740 | `main` (command line), `run` (start-up order), `acme_acceptor`, `spawn_reloader` and `reload`, `shutdown` |
-| `src/config.rs` | ~950 | `Config::from_lookup`: every variable, its default and its validation. Tests use a fake lookup instead of the real environment |
-| `src/app.rs` | ~1160 | `router` (middleware order), `track` (request id, server span, access log), `authenticate`, `auth_api`, `stats`, `prometheus` |
-| `src/proxy.rs` | ~370 | `proxy` (model route, cache, failover loop, upstream span) and `Tracked` (stream wrapper doing the accounting on drop) |
+| `src/main.rs` | ~820 | `main` (command line), `run` (start-up order), `acme_acceptor`, `spawn_reloader` and `reload`, `shutdown` |
+| `src/config.rs` | ~1100 | `Config::from_lookup`: every variable, its default and its validation. Tests use a fake lookup instead of the real environment |
+| `src/app.rs` | ~1280 | `router` (middleware order), `track` (request id, server span, access log), `authenticate`, `auth_api`, `stats`, `prometheus` |
+| `src/proxy.rs` | ~570 | `proxy` (model route, cache, translation, failover loop, upstream span) and `Tracked` (stream wrapper doing the accounting and pricing on drop) |
+| `src/translate.rs` | ~1230 | `request` (OpenAI to Anthropic or Gemini), `response_body` and `error_body` (answers back), `Stream` (event stream translation, one chunk at a time) |
+| `src/pricing.rs` | ~260 | `parse_prices`, `Prices::cost` (exact name, then longest prefix), `parse_decimal` and `money` (integer amounts) |
 | `src/backends.rs` | ~550 | `Pool::select` (model routes), `Pool::order_in` (balancing), `mark_down` / `mark_up`, `spawn_health_checks`, `parse_routes` |
 | `src/usage.rs` | ~180 | `parse`: finds token counts in the tail of a response without decoding it all |
-| `src/telemetry.rs` | ~490 | `init` (log and trace layers, HTTP or gRPC exporter), `init_metrics` (OTLP metrics), trace context extraction and injection |
-| `src/keys.rs` | ~370 | `parse_file`, `KeyStore::verify` (constant time), `Registry` (stats kept across reloads) |
-| `src/limits.rs` | ~370 | `Limits::check_ip` and `check_key`: local buckets or Redis, fail-open or fail-closed; `budget`, `record_tokens` and `cluster_usage` for token budgets |
-| `src/budget.rs` | ~260 | `Budget::parse` (`2m/month`), `Period::window` (UTC windows, calendar months), `LocalUsage` |
+| `src/telemetry.rs` | ~520 | `init` (log and trace layers, HTTP or gRPC exporter), `init_metrics` (OTLP metrics), trace context extraction and injection |
+| `src/keys.rs` | ~410 | `parse_file`, `KeyStore::verify` (constant time), `Registry` (stats kept across reloads) |
+| `src/limits.rs` | ~460 | `Limits::check_ip` and `check_key`: local buckets or Redis, fail-open or fail-closed; `budget`, `spend_budget`, `record_usage` and `cluster_usage` for budgets |
+| `src/budget.rs` | ~320 | `Budget::parse` (`2m/month`), `SpendBudget::parse` (`20/month`), `Period::window` (UTC windows, calendar months), `LocalUsage` |
 | `src/certs.rs` | ~630 | DNS-01: `Manager::step` (load, renew, lock), `issue` (order, TXT records, finalize), the Cloudflare and hook providers, `Resolver` |
 | `src/cache.rs` | ~130 | `Cache::key` (scope, method, path, body hash), expiry and eviction |
 | `src/metrics.rs` | ~220 | `Histogram` (lock-free buckets) and the Prometheus text helpers |
@@ -117,7 +119,7 @@ Other folders:
 |---|---|
 | `assets/` | Dashboard HTML and JS, logos, embedded in the binary with `include_str!` |
 | `public/` | Default home page served from `PUBLIC_DIR` |
-| `scripts/` | End-to-end tests, ACME and OpenTelemetry tests, fake backend, fake collector and fake Cloudflare API |
+| `scripts/` | End-to-end tests, ACME and OpenTelemetry tests, fake backend (OpenAI, Anthropic and Gemini answers), fake collector and fake Cloudflare API |
 | `deploy/` | systemd unit, Caddyfile, Kubernetes manifests, Helm chart, Prometheus alerts |
 | `docs/` | This documentation, also rendered on the website |
 | `site/` | The documentation website: plain HTML, CSS and JS, no build step |

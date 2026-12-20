@@ -33,14 +33,16 @@ They are counted separately in `ferrum_unauthorized_total`.
 | `src/main.rs` | Command line, start-up, live reload (file watching and `SIGHUP`), HTTPS and automatic certificates, graceful drain and shutdown |
 | `src/config.rs` | Reads and validates every environment variable, collecting all errors at once |
 | `src/app.rs` | Shared state, middlewares (request id, access log, auth, limits, security headers), admin endpoints, router |
-| `src/proxy.rs` | `/v1/*`: model route choice, cache lookup, backend selection, failover, streaming with per-backend tracking, upstream spans |
+| `src/proxy.rs` | `/v1/*`: model route choice, cache lookup, translation, backend selection, failover, streaming with per-backend tracking, spend, upstream spans |
+| `src/translate.rs` | OpenAI chat format to and from the Anthropic Messages and Gemini APIs: requests, answers, event streams and errors |
+| `src/pricing.rs` | Price table (`MODEL_PRICES`), cost of an answer in integer nanos of the currency, decimal parsing and formatting |
 | `src/backends.rs` | Backend pool and model routes, round-robin and least-connections, passive pausing, active health checks, live reload |
 | `src/usage.rs` | Reads token usage from the end of backend responses (OpenAI, Ollama and Anthropic formats) |
 | `src/telemetry.rs` | Log output, OpenTelemetry tracer and meter (OTLP over HTTP or gRPC), W3C trace context in and out |
-| `src/budget.rs` | Token budget parsing and UTC windows (hour, day, week, calendar month) |
+| `src/budget.rs` | Token and spend budget parsing and UTC windows (hour, day, week, calendar month) |
 | `src/certs.rs` | DNS-01 certificates: ordering, TXT records through Cloudflare or a hook, storage in a folder or Redis with a lock, renewal |
 | `src/keys.rs` | Key parsing, hashing, constant-time verification, roles, per-key quotas, counters kept across reloads |
-| `src/limits.rs` | Per-IP and per-key limits, token budgets and usage totals, local or shared through Redis, fail-open or fail-closed |
+| `src/limits.rs` | Per-IP and per-key limits, token and spend budgets and usage totals, local or shared through Redis, fail-open or fail-closed |
 | `src/cache.rs` | Optional response cache, scoped per key, with expiry and eviction |
 | `src/metrics.rs` | Lock-free counters and histograms, Prometheus and JSON formatting |
 
@@ -49,23 +51,30 @@ They are counted separately in `ferrum_unauthorized_total`.
 1. **Request id**: taken from `x-request-id` if `TRUST_PROXY=true` and valid, otherwise generated with a per-instance prefix.
 2. **Authentication**: the key from `Authorization: Bearer` or `x-api-key` is hashed with SHA-256 and compared in constant time
    with every stored digest. The role must be `user`.
-3. **Per-key quota** (if the key has `rpm`), then **token budget** (if the key has one), then **per-IP rate limit**.
+3. **Per-key quota** (if the key has `rpm`), then **token budget** and **spend budget** (if the key has them), then
+   **per-IP rate limit**.
    Local counters, or one Redis round trip each when `REDIS_URL` is set.
 4. **Body** read into memory (up to `MAX_BODY_BYTES`), which makes the request replayable.
 5. **Model route**: when routes are configured, the top-level `model` field of a JSON body picks the backend pool: exact
    name, then longest prefix, then the default pool. In strict mode an unknown model is answered `404`.
 6. **Cache**: with `CACHE_TTL_SECS`, a hit is answered immediately.
-7. **Backend order** inside the chosen pool: available backends first, then paused ones as a last resort. Within each
+7. **Translation**: if the pool has Anthropic or Gemini backends, the request is translated once per provider. A request
+   that can't be translated is answered `400`; an endpoint other than chat completions leaves those backends out.
+8. **Backend order** inside the chosen pool: available backends first, then paused ones as a last resort. Within each
    group, round-robin rotation, or fewest requests in progress with `least_conn`.
-8. **Forwarding** with a header allow-list (`Content-Type`, `Accept`, `x-request-id`, and `traceparent` when tracing).
+9. **Forwarding** with a header allow-list (`Content-Type`, `Accept`, `x-request-id`, and `traceparent` when tracing).
    The client's credentials are never forwarded.
-9. **Failover**: a connection error, or a 502, 503 or 504, pauses the backend for `BACKEND_COOLDOWN_SECS` and the next one is
+10. **Failover**: a connection error, or a 502, 503 or 504, pauses the backend for `BACKEND_COOLDOWN_SECS` and the next one is
    tried. The last candidate's answer is returned as is.
-10. **Streaming**: as soon as headers arrive, the body is relayed chunk by chunk with `x-accel-buffering: no`. A wrapper around the
+11. **Streaming**: as soon as headers arrive, the body is relayed chunk by chunk with `x-accel-buffering: no` (Anthropic
+   and Gemini event streams are translated to OpenAI chunks on the way; their non-streamed answers and errors are read
+   whole and translated). A wrapper around the
    stream keeps `ferrum_active_streams` and the backend's active count accurate until the last byte or the client's disconnect,
    records the full response time, and fills the cache when the answer is cacheable. It also keeps the last 16 KiB of a
    successful response; when the stream ends, the token usage found there is added to the key, backend and route, to
    the key's budget window (and to Redis in the background), and to the upstream span, which closes at that moment.
+   With a price table, the tokens are priced for the request's model and the cost is added the same way, to the key,
+   the route and the key's spend window.
 
 ## Backend health
 
@@ -113,7 +122,11 @@ they are missing or close to expiry, stored in `ACME_CACHE_DIR`, and swapped in 
 * Fixed Redis windows allow up to twice the limit across a window boundary.
 * The cache lives in each instance's memory.
 * `/v1/*` request bodies are held in memory, so very large uploads are not a good fit.
-* Ferrum forwards requests as they are; it doesn't translate between provider APIs.
+* Translation covers the OpenAI chat API to Anthropic and Gemini only; other endpoints and other providers need an
+  OpenAI-compatible backend.
+* Spend uses the prices you configure, for input and output tokens; provider discounts (cached input, batch) are not
+  applied.
 * Token counts come from the backends. Ferrum doesn't tokenize, so a backend that doesn't report usage isn't counted.
-* Token budgets are checked before a request and charged after it, so they can be exceeded by the requests in flight.
+* Token and spend budgets are checked before a request and charged after it, so they can be exceeded by the requests in
+  flight.
 * DNS-01 talks to Cloudflare directly; other DNS providers go through a hook program.

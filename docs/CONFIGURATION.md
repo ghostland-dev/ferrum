@@ -25,9 +25,9 @@ Ferrum refuses to start when a value is invalid and lists every problem at once.
 
 | Variable | Default | Description |
 |---|---|---|
-| `UPSTREAM_URLS` | `http://127.0.0.1:11434` | Backends, comma separated. `UPSTREAM_URL` is accepted for a single one. |
+| `UPSTREAM_URLS` | `http://127.0.0.1:11434` | Backends, comma separated. `UPSTREAM_URL` is accepted for a single one. A URL can start with `anthropic+` or `gemini+`, see [Anthropic and Gemini backends](#anthropic-and-gemini-backends). |
 | `UPSTREAM_URLS_FILE` | | File with one backend URL per line (`#` starts a comment). Reloaded on change and on `SIGHUP`. Use it instead of `UPSTREAM_URLS`. |
-| `UPSTREAM_API_KEY` | | Sent to every backend as `Authorization: Bearer …`. Clients never see it. |
+| `UPSTREAM_API_KEY` | | Sent to every OpenAI-compatible backend as `Authorization: Bearer …`, and to Anthropic and Gemini backends when their own key isn't set. Clients never see it. |
 | `LB_STRATEGY` | `round_robin` | `round_robin`, or `least_conn` to send each request to the backend with the fewest requests in progress. `least_conn` suits LLMs, where requests last from milliseconds to minutes. |
 | `BACKEND_COOLDOWN_SECS` | `10` | How long a backend stays paused after a failed request. |
 | `UPSTREAM_CONNECT_TIMEOUT_SECS` | `5` | Connection timeout. After it, Ferrum fails over to the next backend. |
@@ -65,6 +65,75 @@ text-embedding-*     http://cpu1:8000,http://cpu2:8000
 When the routes change, Ferrum validates them completely before switching; if a line is wrong, the previous routes
 stay active. Request and token counters of a route are kept as long as its pattern doesn't change.
 
+## Anthropic and Gemini backends
+
+Clients keep speaking the OpenAI API. A backend URL that starts with `anthropic+` or `gemini+` receives
+`POST /v1/chat/completions` translated to that provider's API, and its answers, streamed or not, are translated back.
+It works in `UPSTREAM_URLS`, `UPSTREAM_URLS_FILE` and model routes, next to ordinary backends.
+
+```text
+# model routes: local models, Claude and Gemini behind one endpoint
+llama*      http://gpu1:8000,http://gpu2:8000
+claude-*    anthropic+https://api.anthropic.com
+gemini-*    gemini+https://generativelanguage.googleapis.com
+```
+
+| Variable | Default | Description |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | | Sent to `anthropic+` backends as `x-api-key`, with `anthropic-version: 2023-06-01`. Falls back to `UPSTREAM_API_KEY`. |
+| `GEMINI_API_KEY` | | Sent to `gemini+` backends as `x-goog-api-key`. Falls back to `UPSTREAM_API_KEY`. |
+| `TRANSLATE_MAX_TOKENS` | `4096` | `max_tokens` sent to Anthropic when the request has neither `max_tokens` nor `max_completion_tokens`. Anthropic requires one. |
+
+What is translated:
+
+* Messages: `system` and `developer` (joined into Anthropic's `system` or Gemini's `systemInstruction`), `user`,
+  `assistant` and `tool`. Consecutive messages of the same role are merged, as both APIs expect turns to alternate.
+* Content: text, and images as `data:` URLs (Anthropic also takes `https:` image URLs). Audio and file parts are refused
+  with `400`.
+* Tools: `tools`, `tool_choice` (`auto`, `none`, `required`, or one function), `parallel_tool_calls: false` for
+  Anthropic, assistant `tool_calls` and `tool` results. For Gemini, the JSON Schema keywords it refuses
+  (`additionalProperties`, `$schema`) are removed.
+* Settings: `max_tokens` or `max_completion_tokens`, `temperature` (capped at 1 for Anthropic), `top_p`, `stop`,
+  `user` (Anthropic `metadata.user_id`), `response_format` JSON mode and JSON schema (Gemini).
+* Answers: text, tool calls, `finish_reason` (`stop`, `length`, `tool_calls`, `content_filter`) and `usage`, with
+  Anthropic prompt-cache tokens added to `prompt_tokens` and Gemini thinking tokens to `completion_tokens`.
+* Streams: OpenAI `chat.completion.chunk` events ending with `data: [DONE]`, plus the usage chunk when the request
+  sets `stream_options.include_usage`. Tokens are counted either way.
+* Errors: the provider's status code, with the body in the OpenAI shape `{"error": {"message", "type", "code"}}`.
+
+Other endpoints (`/v1/embeddings`, `/v1/models`, images, audio) are not translated: Anthropic and Gemini backends are
+skipped for them, and a route with no other backend answers `404` with the code `unsupported_endpoint`. A request that
+can't be translated (no `messages`, invalid JSON) gets `400` with the code `translation_failed` before any backend is
+called. Failover, health checks, caching, token counting and spend work as for any backend.
+
+## Spend
+
+Ferrum turns the tokens of every answer into money, with the prices you give it. Spend is counted per key and per
+route, shown in `/_ferrum/usage`, `/_ferrum/stats`, `/metrics` and the dashboard, and can be limited per key.
+
+| Variable | Default | Description |
+|---|---|---|
+| `MODEL_PRICES` | | Price table, one model per line or separated by `;`. See the format below. Without it, spend is not tracked. |
+| `MODEL_PRICES_FILE` | | Same format in a file, reloaded on change and on `SIGHUP`. Use it instead of `MODEL_PRICES`. |
+| `PRICE_CURRENCY` | `USD` | Three-letter code of the currency the prices are in. It is a label: Ferrum doesn't convert. |
+| `KEY_SPEND_BUDGET` | | Default spend budget per user key, as `AMOUNT/hour`, `/day`, `/week` or `/month`, for example `20/month`. A key's `spend=` option overrides it. |
+
+```text
+# model pattern      input   output    (price per million tokens)
+gpt-4o               2.50    10.00
+claude-sonnet-*      3       15
+claude-haiku-*       0.80    4
+gemini-2.5-flash     0.30    2.50
+llama*               0       0
+```
+
+* A pattern is a model name, or a prefix ending with `*`; an exact name wins, then the longest prefix.
+* The model is the `model` field of the request. Answers for a model with no price are counted in
+  `ferrum_unpriced_responses_total`, so you notice a missing line; list local models at `0 0` to keep that counter
+  quiet.
+* Prices have at most 6 decimals. Amounts are kept as integers (10⁻⁹ of the currency), so totals never drift.
+* Ferrum prices input and output tokens. Discounts such as cached-input prices or batch rates are not applied.
+
 ## Access control
 
 | Variable | Default | Description |
@@ -74,6 +143,7 @@ stay active. Request and token counters of a route are kept as long as its patte
 | `API_KEYS_FILE` | | Named keys with roles and quotas, reloaded on change and on `SIGHUP`. See [Keys file](#keys-file). |
 | `ALLOW_ANONYMOUS` | `false` | With no key configured, `/v1/*`, `/metrics` and `/_ferrum/stats` answer `401` unless this is `true`. |
 | `KEY_RATE_LIMIT_RPM` | `0` | Default quota per key in requests per minute. `0` means no quota. A key's `rpm=` option overrides it. |
+| `KEY_SPEND_BUDGET` | | Default spend budget per user key, see [Spend](#spend). |
 | `KEY_TOKEN_BUDGET` | | Default token budget per user key, as `N/hour`, `N/day`, `N/week` or `N/month` (`k` and `m` suffixes allowed, for example `2m/month`). A key's `tokens=` option overrides it. Windows are fixed and in UTC. With `REDIS_URL`, usage is counted across the cluster. |
 | `RATE_LIMIT_RPS` | `20` | Requests per second allowed per client IP on `/v1/*`, burst included. |
 | `TRUST_PROXY` | `false` | Read the client IP from `X-Forwarded-For` and accept an incoming `X-Request-Id`. Only enable it when Ferrum can be reached solely through your proxy, otherwise both headers can be forged. |
@@ -83,7 +153,7 @@ stay active. Request and token counters of a route are kept as long as its patte
 
 ```text
 # name       key, or sha256:<hex> of the key                                   options
-alice        3f6c0e2b9b1d4c7a8e5f...                                            rpm=120
+alice        3f6c0e2b9b1d4c7a8e5f...                                            rpm=120 spend=20/month
 ci-pipeline  sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 rpm=600
 grafana      sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae role=admin
 ```
@@ -96,6 +166,10 @@ grafana      sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266
   gets `429` with `x-ratelimit-scope: tokens` until the window ends. `tokens=none` removes the default budget for this key.
   Usage is only known when a response ends, so the request that crosses the budget completes, and concurrent requests
   can go a little over.
+* `spend=AMOUNT/period`: spend budget in the currency of `PRICE_CURRENCY`, for example `spend=20/month` or
+  `spend=0.50/day`. Once used up, the key gets `429` with `x-ratelimit-scope: spend` and the code
+  `spend_budget_exceeded` until the window ends. `spend=none` removes the default. It needs `MODEL_PRICES`, and it is
+  charged when a response ends, like token budgets.
 
 When the file changes, Ferrum validates it completely before switching. If any line is wrong, the previous keys stay
 active, the error is logged and `ferrum_config_reload_errors_total` increases. Counters and quotas of a key are kept
@@ -233,5 +307,12 @@ BIND=0.0.0.0:443 API_KEYS=$(openssl rand -hex 32) ./ferrum
 UPSTREAM_URLS=http://small:11434 \
 MODEL_ROUTES="llama3.1:70b http://gpu1:8000,http://gpu2:8000; text-embedding-* http://cpu1:8000" \
 OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 \
+API_KEYS_FILE=/etc/ferrum/keys ./ferrum
+
+# Local models plus Claude and Gemini, priced in euros, 30 EUR per key per month
+UPSTREAM_URLS=http://ollama:11434 \
+MODEL_ROUTES="claude-* anthropic+https://api.anthropic.com; gemini-* gemini+https://generativelanguage.googleapis.com" \
+ANTHROPIC_API_KEY=sk-ant-... GEMINI_API_KEY=... \
+MODEL_PRICES_FILE=/etc/ferrum/prices PRICE_CURRENCY=EUR KEY_SPEND_BUDGET=30/month \
 API_KEYS_FILE=/etc/ferrum/keys ./ferrum
 ```

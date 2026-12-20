@@ -38,6 +38,9 @@ REDIS_URL=redis://redis.internal:6379 RATE_LIMIT_RPS=20 KEY_RATE_LIMIT_RPM=600 .
   tokens of each response to it afterwards, in the background. Counts kept in Redis are therefore slightly behind
   during bursts, and a key can go a little over its budget across the cluster. Totals per key are kept in the hash
   `ferrum:usage:<name>`.
+* Spend budgets work the same way with `ferrum:spend:<name>:<period>:<id>`, counted in 10⁻⁹ of the currency, and the
+  spend total is the `spend` field of the same hash. Give every instance the same `MODEL_PRICES` (or the same
+  `MODEL_PRICES_FILE`), otherwise they price the same answers differently.
 
 Any Redis-compatible server works (Redis, Valkey, KeyDB, managed services such as ElastiCache or Memorystore).
 
